@@ -55,20 +55,12 @@
           "city": "İstanbul"
         },
         {
-          "name": "Meteorolojinin Sesi",
-          "url": "http://radyomgm.canliyayinda.com/;stream.mp3"
-        },
-        {
           "name": "Radyo Trafik İstanbul",
           "url": "http://37.247.100.118/stream/157/"
         },
         {
           "name": "Radyo Trafik Ankara",
           "url": "http://live2.radyotvonline.com:8000/"
-        },
-        {
-          "name": "Replay News Türkçe",
-          "url": "https://replaynewstr.ice.infomaniak.ch/replaynewstr-128.mp3"
         }
       ]
     },
@@ -134,16 +126,12 @@
           "url": "http://yayin2.yayindakiler.com:4134/;stream.nsv"
         },
         {
-          "name": "Köroğlu FM",
-          "url": "https://yayin.turkhosted.com:6068/stream?/;stream.mp3"
-        },
-        {
           "name": "Radyo Venüs",
           "url": "https://stream2.rtvtakip.com:7005/;stream.mp3"
         },
         {
           "name": "Pop 90 Turkey",
-          "url": "http://21633.live.streamtheworld.com:3690/POP90AAC_SC"
+          "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/POP90AAC_SC"
         },
         {
           "name": "90lar Türkiye",
@@ -194,11 +182,6 @@
           "city": "İstanbul"
         },
         {
-          "name": "Slow Türk",
-          "url": "https://radyo.duhnet.tv/slowturk",
-          "city": "İstanbul"
-        },
-        {
           "name": "Power Love",
           "url": "https://listen.powerapp.com.tr/powerlove/mpeg/icecast.audio"
         },
@@ -225,10 +208,6 @@
         {
           "name": "Kiss Türk Slow",
           "url": "http://dijimedya.radyotvonline.net/turkslow"
-        },
-        {
-          "name": "Karma Türk Slow",
-          "url": "https://yayin.radyomadyo.com:8004/stream"
         },
         {
           "name": "HayatMix Slow",
@@ -329,56 +308,7 @@
       ]
     },
     {
-      "name": "Rock",
-      "stations": [
-        {
-          "name": "Power Türk Rock",
-          "url": "https://listen.powerapp.com.tr/powerturkrock/mpeg/icecast.audio"
-        },
-        {
-          "name": "Radyo Eksen",
-          "url": "http://eksenwmp.radyotvonline.com/;stream.mp3"
-        },
-        {
-          "name": "JoyTürk Rock",
-          "url": "http://23613.live.streamtheworld.com/JOYTURK_ROCK128AAC.aac"
-        },
-        {
-          "name": "Türk Rock FM",
-          "url": "https://yayin5.radyohizmeti.com/8090/stream"
-        },
-        {
-          "name": "Virgin Radio",
-          "url": "http://28933.live.streamtheworld.com:3690/VIRGIN_RADIO_SC"
-        },
-        {
-          "name": "Rock FM",
-          "url": "https://rockfm.rockfm.com.tr:9450/stream"
-        },
-        {
-          "name": "Rock Station",
-          "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/ROCK_STATION128AAC.aac?/;stream.mp3"
-        },
-        {
-          "name": "İTÜ Radyosu Rock",
-          "url": "http://160.75.86.29:8095/"
-        },
-        {
-          "name": "Mood Rock",
-          "url": "https://radyo.yayin.com.tr:6321/;"
-        },
-        {
-          "name": "Max FM",
-          "url": "http://live2.radyotvonline.com:8025/"
-        },
-        {
-          "name": "Radyo ODTÜ",
-          "url": "http://stream.radyoodtu.com.tr/;"
-        }
-      ]
-    },
-    {
-      "name": "Zonguldak",
+      "name": "Yerel",
       "stations": [
         {
           "name": "Enerji FM",

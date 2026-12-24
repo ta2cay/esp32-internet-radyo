@@ -1,14 +1,24 @@
 // İnternet radyosu: Wi-Fi → MP3/AAC yayını → MAX98357A (I2S) → 4Ω hoparlör
 // İstasyonlar kategorilere ayrılmış olarak LittleFS'teki /stations.json'dan okunur
 // (data/stations.json; yükle: pio run -t uploadfs). Dosya yoksa koddaki yedek liste çalar.
+// Açılış: açılış ekranı (saat, tarih, iç sıcaklık/nem) → doğrudan menü; radyo kendiliğinden çalmaz
+// (Ayarlar'da "Açılışta: Son istasyon" seçilirse çalar).
 // Encoder tek kuralla çalışır: ÇEVİR = seç, BAS = tamam (uzun basma yok).
 //   Çalarken: çevir = aynı kategoride istasyon değiştir (1 s durunca çalar), bas = menüyü aç.
-//   Menü: ◀ Kapat, ★ Favoriye ekle/çıkar (çalan istasyon), Favoriler, Son Dinlenenler, kategoriler.
+//   Menü: ◀ Kapat, ★ Favoriye ekle/çıkar (çalan istasyon), Favoriler, Son Dinlenenler, kategoriler, Ayarlar.
+//   (Henüz bir şey çalmadıysa Kapat ve Favoriye ekle satırları yoktur.)
 //   İstasyon listesi: ilk satır ◀ Geri; istasyona basınca çalar ve menü kapanır.
-//   Menüde 10 s işlem olmazsa kapanır.
+//   Ayarlar: parlaklık, gece karartma, en yüksek ses, açılışta ne olacağı; basınca değer değişir.
+//   Bir şey çalarken menüde 10 s işlem olmazsa kapanır.
 // Pot (G35) sesi ayarlar. Seri port: 'n' sonraki, 'p' önceki, 'c' sonraki kategori, 'f' favori.
-// ILI9341 2.8" ekran: saat/tarih/Wi-Fi, istasyon kartı, çalan şarkı + spektrum çubukları, ses,
-// iç kart (sıcaklık / nem / bugünkü dinleme süresi ve şarkı sayısı), dış kart (Open-Meteo: şu an + 3 gün tahmin).
+// 1.8" ST7735 128x160 ekran: saat/Wi-Fi, istasyon kartı, çalan şarkı + spektrum çubukları, ses,
+// altta iç ortam kartı (DHT11, G26: oda sıcaklığı ve nem).
+// v2.0 ile eklenenler:
+//   Deprem: Kandilli son depremler listesi 2 dk'da bir çekilir; menüde "Son Depremler" (basınca ayrıntı),
+//   Ayarlar'daki eşiği geçen ve son 30 dk'da olan deprem tam ekran kırmızı uyarı olarak çıkar.
+//   Saat / Alarm menüsü: uyku zamanlayıcı (son 30 s ses kısılarak kapanır), alarm (sesi yavaşça açarak
+//   son istasyonu çalar), radyoyu kapat → bekleme ekranı (büyük saat; basınca radyo açılır).
+//   Kablosuz güncelleme (ArduinoOTA, ad "radyo"): pio run -e netradio_ota -t upload
 // Fontlar src/fonts.h'de (tools/make_fonts.py üretir), Türkçe harf içerir.
 // Son çalan istasyonun adresi NVS'te saklanır, açılışta oradan devam edilir.
 // STATION_SCAN tanımlıysa açılışta her istasyon denenir ve çalışanlar raporlanır.
@@ -17,16 +27,24 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <ArduinoOTA.h>
 #include <Audio.h>
 #include <TFT_eSPI.h>
-#include <DHT.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
+#include <DHT.h>
 #include <Preferences.h>
 #include <time.h>
+#include <esp_system.h>
 #include "soc/rtc_cntl_reg.h"
 #include "secrets.h"
 #include "fonts.h"
+
+// Kablosuz yükleme şifresi; platformio.ini'deki [env:netradio_ota] --auth ile aynı olmalı.
+// secrets.h'de OTA_PASS tanımlanırsa o kullanılır.
+#ifndef OTA_PASS
+#define OTA_PASS "radyo1234"
+#endif
 
 #define STATION_SCAN 0
 #define USE_POT 1  // pot takılınca 1 yap; 0 iken ses VOL_FIXED'de sabit
@@ -39,16 +57,11 @@ constexpr uint8_t ENC_CLK  = 32;
 constexpr uint8_t ENC_DT   = 33;
 constexpr uint8_t ENC_SW   = 27;  // KY-040 düğmesi, basınca LOW
 constexpr uint8_t POT      = 35;  // ADC1; Wi-Fi açıkken ADC2 pinleri okunamaz
-constexpr uint8_t DHT_PIN  = 26;
 constexpr uint8_t VOL_MAX  = 21;  // kütüphanenin üst sınırı
 constexpr uint8_t VOL_FIXED = 10; // pot yokken orta seviye
 constexpr uint8_t BL_CH    = 7;   // arka ışık PWM kanalı (TFT_BL = G4)
+constexpr uint8_t DHT_PIN  = 26;  // DHT11 modülü (S ucu); modülde 10k pull-up var
 
-// Dış hava: Çaycuma. Düz HTTP: yayın zaten bir TLS bağlantısı tutuyor, ikincisine RAM yetmeyebilir.
-constexpr char WEATHER_URL[] =
-    "http://api.open-meteo.com/v1/forecast?latitude=41.4264&longitude=32.0756"
-    "&current=temperature_2m,weather_code,is_day"
-    "&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=4&timezone=Europe%2FIstanbul";
 constexpr char TZ_TR[] = "<+03>-3";  // Türkiye: sabit UTC+3
 constexpr uint8_t NIGHT_FROM = 23, NIGHT_TO = 7, BL_DAY = 255, BL_NIGHT = 40;
 
@@ -122,7 +135,6 @@ void loadStations() {
 Audio audio;
 TFT_eSPI tft;
 TFT_eSprite sprA(&tft), sprB(&tft);  // şarkı satırları; kayan yazı titremesin diye ekran dışında çizilir
-DHT dht(DHT_PIN, DHT11);
 Preferences prefs;
 // Çalan istasyon (cat/idx), encoder'la seçilmiş ama henüz çalmayan (selCat/selIdx).
 int cat = 0, idx = 0, selCat = 0, selIdx = 0;
@@ -165,65 +177,224 @@ int countLines(const String& s) {
   return n;
 }
 
-// ---- Dış hava (core 0'da ayrı görev; HTTP beklerken ses ve ekran donmaz) ----
-// days: yarından başlayarak 3 günlük tahmin (wday 0 = Pazar)
-struct DayWx { int code, wday; float hi, lo; };
-struct Outdoor { bool valid = false; float t = NAN; int code = 0; bool day = true; DayWx days[3]; int nDays = 0; };
-Outdoor outdoor;
-volatile uint32_t outdoorVer = 0;
-portMUX_TYPE wxMux = portMUX_INITIALIZER_UNLOCKED;
+// ---- Ayarlar (NVS: s_bri, s_night, s_vcap, s_boot, s_quake, a_on, a_min) ----
+constexpr uint8_t BRIGHT[] = {255, 190, 128, 64};
+const char* const BRIGHT_TXT[] = {"%100", "%75", "%50", "%25"};
+constexpr uint8_t VOL_CAPS[] = {21, 18, 15, 12};  // düşük tavan = amfi daha az akım çeker
+constexpr float QUAKE_LVLS[] = {0, 3.5f, 4.0f, 4.5f, 5.0f};  // deprem uyarısı eşiği; 0 = kapalı
+const char* const QUAKE_TXT[] = {"Kapalı", "3.5+", "4.0+", "4.5+", "5.0+"};
+struct Settings {
+  uint8_t bright = 0, volCap = 0, quakeLvl = 2;
+  bool nightDim = true, bootPlay = false, alarmOn = false;
+  uint16_t alarmMin = 7 * 60;  // alarm saati, gece yarısından beri dakika
+} cfg;
+enum { S_BACK, S_BRIGHT, S_NIGHT, S_VOLCAP, S_BOOT, S_QUAKE, S_IP, S_COUNT };
+int volCap() { return VOL_CAPS[cfg.volCap]; }
 
-void weatherTask(void*) {
+void loadCfg() {
+  cfg.bright = std::min<uint8_t>(prefs.getUChar("s_bri", 0), 3);
+  cfg.volCap = std::min<uint8_t>(prefs.getUChar("s_vcap", 0), 3);
+  cfg.nightDim = prefs.getBool("s_night", true);
+  cfg.bootPlay = prefs.getBool("s_boot", false);
+  cfg.quakeLvl = std::min<uint8_t>(prefs.getUChar("s_quake", 2), 4);
+  cfg.alarmOn = prefs.getBool("a_on", false);
+  cfg.alarmMin = std::min<uint16_t>(prefs.getUShort("a_min", 7 * 60), 24 * 60 - 1);
+}
+void saveCfg() {
+  prefs.putUChar("s_bri", cfg.bright);
+  prefs.putUChar("s_vcap", cfg.volCap);
+  prefs.putBool("s_night", cfg.nightDim);
+  prefs.putBool("s_boot", cfg.bootPlay);
+  prefs.putUChar("s_quake", cfg.quakeLvl);
+  prefs.putBool("a_on", cfg.alarmOn);
+  prefs.putUShort("a_min", cfg.alarmMin);
+}
+
+// Bekleme (radyo kapalı, büyük saat) ve uyku zamanlayıcı
+bool standby = false;
+uint32_t sleepUntil = 0;  // millis; 0 = uyku zamanlayıcı kapalı
+int sleepLeftMin() { return sleepUntil ? (int)((sleepUntil - millis() + 59999) / 60000) : 0; }
+
+// Gündüz seçilen parlaklık; gece karartma açıksa 23–07 arası kısık. Beklemede daha da kısık.
+void applyBacklight() {
+  struct tm t;
+  const bool night = cfg.nightDim && getLocalTime(&t, 0) && (t.tm_hour >= NIGHT_FROM || t.tm_hour < NIGHT_TO);
+  uint8_t lvl = night ? std::min(BL_NIGHT, BRIGHT[cfg.bright]) : BRIGHT[cfg.bright];
+  if (standby) lvl = night ? 10 : lvl / 3;
+  ledcWrite(BL_CH, lvl);
+}
+
+const char* const DAYS[] = {"Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"};
+const char* const MONTHS[] = {"Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
+                              "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"};
+
+// ---- İç ortam: DHT11 (core 0'da ayrı görev; okuma ~25 ms sürer, ses ve ekran etkilenmez) ----
+// DHT11 en az 1 s aralık ister; 5 s'de bir okunur. 3 art arda hata olursa kart "Sensör yok" der.
+struct Indoor { bool valid; bool failed; float t, rh; };
+Indoor indoor = {false, false, NAN, NAN};
+volatile uint32_t indoorVer = 0;
+portMUX_TYPE inMux = portMUX_INITIALIZER_UNLOCKED;
+DHT dht(DHT_PIN, DHT11);
+
+void climateTask(void*) {
+  uint8_t fails = 0;
+  float lastT = NAN, lastH = NAN;
+  dht.begin();
+  vTaskDelay(pdMS_TO_TICKS(1500));  // sensör güç verildikten sonra ~1 s ister
+  for (;;) {
+    const float h = dht.readHumidity(), t = dht.readTemperature();
+    if (isnan(h) || isnan(t)) {
+      if (fails < 3 && ++fails == 3) {
+        portENTER_CRITICAL(&inMux);
+        indoor = Indoor{false, true, NAN, NAN};
+        indoorVer++;
+        portEXIT_CRITICAL(&inMux);
+        lastT = lastH = NAN;
+        Serial.println("[iklim] DHT11 okunamiyor");
+      }
+    } else {
+      fails = 0;
+      if (t != lastT || h != lastH) {
+        lastT = t;
+        lastH = h;
+        portENTER_CRITICAL(&inMux);
+        indoor = Indoor{true, false, t, h};
+        indoorVer++;
+        portEXIT_CRITICAL(&inMux);
+        Serial.printf("[iklim] %.0f C  nem %.0f %%\n", t, h);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+}
+
+// ---- Deprem: Kandilli Rasathanesi son depremler listesi (core 0'da ayrı görev) ----
+// Düz HTTP metin sayfası, en yeni deprem en üstte. Satır biçimi:
+// "2026.12.24 08:25:06  38.2912   38.7797       16.7      -.-  1.3  -.-   KARSIYAKA-PUTURGE (MALATYA)   İlksel"
+// Büyüklük: Mw varsa o, yoksa ML, yoksa MD. Listede Q_LIST_MIN ve üstü en yeni QMAX deprem tutulur.
+constexpr char QUAKE_URL[] = "http://www.koeri.boun.edu.tr/scripts/lst0.asp";
+constexpr int QMAX = 10;
+constexpr float Q_LIST_MIN = 2.5f;
+constexpr long Q_ALERT_AGE_S = 30 * 60;  // bundan eski deprem için uyarı çıkmaz
+struct Quake { time_t when; float mag, depth; char place[48]; };
+Quake qShared[QMAX];
+int qSharedN = 0;
+Quake qAlert;
+volatile uint32_t quakeVer = 0, qAlertVer = 0;
+volatile uint32_t qLastAlert = 0;  // son uyarı verilen depremin zamanı (NVS q_last)
+portMUX_TYPE qMux = portMUX_INITIALIZER_UNLOCKED;
+Quake qList[QMAX];  // ana döngünün kopyası (menü bunu çizer)
+int qCount = 0;
+bool qLoaded = false;
+
+bool parseQuake(const char* l, Quake& q) {
+  if (strlen(l) < 70 || !isdigit((uint8_t)l[0]) || l[4] != '.') return false;
+  struct tm t = {};
+  float lat, lon, dep;
+  char md[8], ml[8], mw[8];
+  int n = 0;
+  if (sscanf(l, "%d.%d.%d %d:%d:%d %f %f %f %7s %7s %7s %n", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour,
+             &t.tm_min, &t.tm_sec, &lat, &lon, &dep, md, ml, mw, &n) < 12 || !n)
+    return false;
+  t.tm_year -= 1900;
+  t.tm_mon -= 1;
+  t.tm_isdst = 0;
+  q.when = mktime(&t);  // saatler Türkiye saati; TZ zaten UTC+3
+  auto val = [](const char* s) { return s[0] == '-' ? NAN : (float)atof(s); };  // "-.-" = yok
+  float m = val(mw);
+  if (isnan(m)) m = val(ml);
+  if (isnan(m)) m = val(md);
+  if (isnan(m)) return false;
+  q.mag = m;
+  q.depth = dep;
+  const char* p = l + n;
+  const char* e = strstr(p, "  ");
+  size_t len = e ? (size_t)(e - p) : strlen(p);
+  while (len && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
+  len = std::min(len, sizeof(q.place) - 1);
+  memcpy(q.place, p, len);
+  q.place[len] = 0;
+  return true;
+}
+
+void quakeTask(void*) {
+  static Quake list[QMAX];
+  static char line[200];
+  vTaskDelay(pdMS_TO_TICKS(5000));
   for (;;) {
     uint32_t wait = 60000;
-    if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.status() == WL_CONNECTED && time(nullptr) > 1700000000) {
       WiFiClient client;
       HTTPClient http;
       http.setTimeout(8000);
-      http.useHTTP10(true);  // chunked gelmesin, akış doğrudan JSON'a verilebilsin
-      if (http.begin(client, WEATHER_URL) && http.GET() == HTTP_CODE_OK) {
-        JsonDocument doc;
-        if (!deserializeJson(doc, http.getStream())) {
-          JsonObject cur = doc["current"];
-          Outdoor o;
-          o.t = cur["temperature_2m"] | NAN;
-          o.code = cur["weather_code"] | 0;
-          o.day = (cur["is_day"] | 1) == 1;
-          o.valid = !isnan(o.t);
-          JsonObject daily = doc["daily"];  // [0] bugün, 1..3 sonraki günler
-          for (int i = 1; i <= 3; i++) {
-            const char* date = daily["time"][i] | "";
-            struct tm d = {};
-            if (sscanf(date, "%d-%d-%d", &d.tm_year, &d.tm_mon, &d.tm_mday) != 3) break;
-            d.tm_year -= 1900;
-            d.tm_mon -= 1;
-            d.tm_hour = 12;
-            mktime(&d);  // tm_wday'i doldurur
-            DayWx& w = o.days[o.nDays];
-            w.code = daily["weather_code"][i] | 0;
-            w.hi = daily["temperature_2m_max"][i] | NAN;
-            w.lo = daily["temperature_2m_min"][i] | NAN;
-            w.wday = d.tm_wday;
-            if (isnan(w.hi) || isnan(w.lo)) break;
-            o.nDays++;
-          }
-          if (o.valid) {
-            portENTER_CRITICAL(&wxMux);
-            outdoor = o;
-            outdoorVer++;
-            portEXIT_CRITICAL(&wxMux);
-            wait = 15UL * 60 * 1000;
-            Serial.printf("[hava] %.1f C kod %d, tahmin %d gun\n", o.t, o.code, o.nDays);
+      http.useHTTP10(true);  // chunked gelmesin, satırlar doğrudan okunsun
+      if (http.begin(client, QUAKE_URL) && http.GET() == HTTP_CODE_OK) {
+        WiFiClient* s = http.getStreamPtr();
+        s->setTimeout(3000);
+        int n = 0, lines = 0;
+        const uint32_t t0 = millis();
+        while (n < QMAX && lines < 700 && millis() - t0 < 20000 && (s->connected() || s->available())) {
+          const size_t k = s->readBytesUntil('\n', line, sizeof(line) - 1);
+          line[k] = 0;
+          lines++;
+          Quake q;
+          if (parseQuake(line, q) && q.mag >= Q_LIST_MIN) list[n++] = q;
+        }
+        if (n) {
+          portENTER_CRITICAL(&qMux);
+          memcpy(qShared, list, n * sizeof(Quake));
+          qSharedN = n;
+          quakeVer++;
+          portEXIT_CRITICAL(&qMux);
+          wait = 120000;
+          Serial.printf("[deprem] %d kayit, en yeni %.1f %s\n", n, list[0].mag, list[0].place);
+          // Uyarı: eşiği geçen, son 30 dk içindeki, daha önce gösterilmemiş en yeni deprem
+          const float thr = QUAKE_LVLS[cfg.quakeLvl];
+          const time_t now = time(nullptr);
+          for (int i = 0; thr > 0 && i < n; i++) {
+            if ((long)(now - list[i].when) > Q_ALERT_AGE_S) break;
+            if (list[i].mag >= thr && (uint32_t)list[i].when > qLastAlert + 60) {
+              qLastAlert = (uint32_t)list[i].when;
+              portENTER_CRITICAL(&qMux);
+              qAlert = list[i];
+              qAlertVer++;
+              portEXIT_CRITICAL(&qMux);
+              Serial.printf("[deprem] UYARI %.1f %s\n", list[i].mag, list[i].place);
+              break;
+            }
           }
         }
       } else {
-        Serial.println("[hava] alinamadi");
+        Serial.println("[deprem] alinamadi");
       }
       http.end();
     }
     vTaskDelay(pdMS_TO_TICKS(wait));
   }
 }
+
+uint16_t magColor(float m) { return m < 3 ? C_MUTED : m < 4 ? C_WARN : m < 5 ? RGB(0xFB923C) : C_ERR; }
+
+void ageText(time_t when, char* buf, size_t n) {
+  const long s = (long)(time(nullptr) - when);
+  if (s < 60) snprintf(buf, n, "şimdi");
+  else if (s < 3600) snprintf(buf, n, "%ld dk", s / 60);
+  else if (s < 86400) snprintf(buf, n, "%ld sa", s / 3600);
+  else snprintf(buf, n, "%ld gün", s / 86400);
+}
+
+// "KARSIYAKA-PUTURGE (MALATYA)" → a = "KARSIYAKA-PUTURGE", b = "MALATYA"
+void splitPlace(const char* p, String& a, String& b) {
+  const String s(p);
+  const int i = s.indexOf(" (");
+  if (i < 0) { a = s; b = ""; return; }
+  a = s.substring(0, i);
+  b = s.substring(i + 2);
+  b.replace(")", "");
+}
+
+// Tam ekran deprem görünümü: uyarı (kırmızı) ya da listeden açılan ayrıntı
+struct Overlay { bool active = false, alarm = false, drawn = false; Quake q; uint32_t until = 0; } ov;
 
 // ---- Metin yardımcıları ----
 // Fontta bulunan ASCII dışı harfler (tools/make_fonts.py TEXT ile aynı olmalı)
@@ -288,11 +459,13 @@ String fitText(TFT_eSPI& d, String s, int maxW) {
 }
 
 // ---- Ekran ----
-// Dikey 240x320. Yalnızca değişen bölge yeniden çizilir; tam ekran çizim
+// Dikey 128x160 (ST7735). Yalnızca değişen bölge yeniden çizilir; tam ekran çizim
 // audio.loop()'u geciktirip sese takılma yapar. Her döngüde en fazla bir bölge çizilir.
-constexpr int SW = 240, SH = 320;
-constexpr int Y_STATION = 30, Y_SONG = 114, Y_VOL = 192, Y_CARDS = 220;
-constexpr int SPR_W = 224, SPR_X = 8, SPR_A_Y = 138, SPR_B_Y = 166, SCROLL_GAP = 48;
+// Ekran ters/yan görünürse TFT_ROT'u 0..3 arasında değiştir.
+constexpr uint8_t TFT_ROT = 0;
+constexpr int SW = 128, SH = 160;
+constexpr int Y_STATION = 16, Y_SONG = 68, Y_VOL = 117, Y_CARDS = 131;
+constexpr int SPR_W = 122, SPR_X = 3, SPR_A_Y = 82, SPR_B_Y = 100, SCROLL_GAP = 30;
 
 const uint8_t* curFont = nullptr;
 void useFont(const uint8_t* f) {
@@ -308,33 +481,7 @@ void text(const String& s, int x, int y, uint16_t fg, uint16_t bg, uint8_t datum
 }
 
 char title[128] = "";
-float tempC = NAN, hum = NAN;
 int shownVol = 0;
-// Kartlar 4 s'de bir sayfa değiştirir. İçeri: 0 sıcaklık, 1 nem, 2 bugünkü dinleme.
-// Dışarı: 0 şu an (8 s), 1.. tahmin günleri.
-int indoorPage = 0, outdoorPage = 0;
-uint32_t lastIndoorFlip = 0, lastOutdoorFlip = 0;
-
-// ---- Bugünkü dinleme: süre ve şarkı sayısı ----
-// NVS "sday" (yıl*1000 + yılın günü), "ssec", "ssong". Gün değişince sıfırlanır, 5 dk'da bir kaydedilir.
-uint32_t statDay = 0, listenMs = 0, songCount = 0, savedSec = 0;
-char lastSong[128] = "";
-
-void saveStats() {
-  savedSec = listenMs / 1000;
-  prefs.putUInt("sday", statDay);
-  prefs.putUInt("ssec", savedSec);
-  prefs.putUInt("ssong", songCount);
-}
-
-void checkStatDay(const struct tm& t) {
-  const uint32_t day = (t.tm_year + 1900) * 1000 + t.tm_yday;
-  if (day == statDay) return;
-  statDay = day;
-  listenMs = songCount = 0;
-  lastSong[0] = 0;
-  saveStats();
-}
 
 // ---- Spektrum çubukları (VU) ----
 // Çözülen ses, kesim frekansları yarıya inen 7 alçak geçiren süzgeçle 8 banda ayrılır
@@ -360,19 +507,53 @@ void vuFeed(const int16_t* b, uint16_t frames, uint8_t ch) {
   }
   vuN += frames;
 }
-// Menü: ana menü ya da bir listenin istasyonları; imleç listCursor.
-// Ana menü satırları: 0 Kapat, 1 Favoriye ekle/çıkar, 2 Favoriler, 3 Son Dinlenenler,
-// ayırıcı çizgiden sonra 4.. gerçek kategoriler.
+// Menü: ana menü, bir listenin istasyonları ya da ayarlar; imleç listCursor.
+// Ana menü satırları mainRows'ta: [Kapat, Favoriye ekle/çıkar,] Favoriler, Son Dinlenenler,
+// ayırıcı çizgiden sonra kategoriler, en sonda Ayarlar. Köşeli parantezdekiler yalnız bir şey çalmışsa.
 // İstasyon listesi: satır 0 Geri, sonra items; menuCat >= 0 gerçek kategori, LIST_FAV ya da LIST_RECENT.
-enum class Menu { None, Main, Stations };
+// Saat / Alarm menüsü: Geri, Uyku zamanlayıcı, Alarm açık/kapalı, Alarm saati (bas → çevirerek ayarla), Radyoyu kapat.
+// Son Depremler: satır 0 Geri, sonra qList; depreme basınca ayrıntı ekranı.
+enum class Menu { None, Main, Stations, Settings, Clock, Quakes };
 Menu menu = Menu::None;
 constexpr int LIST_FAV = -1, LIST_RECENT = -2;
-constexpr int M_CLOSE = 0, M_FAVADD = 1, M_FAVS = 2, M_RECENT = 3, CAT_OFS = 4;
+enum { C_BACK, C_SLEEP, C_ALARM, C_ATIME, C_OFF, C_COUNT };
+bool editTime = false;  // alarm saati ayarlanıyor: çevir = ±5 dk, bas = tamam
+enum MKind { MK_CLOSE, MK_FAVADD, MK_FAVS, MK_RECENT, MK_CAT, MK_QUAKES, MK_CLOCK, MK_SETTINGS };
+struct MRow { MKind k; int c; };
+std::vector<MRow> mainRows;
+bool started = false;  // açılıştan beri bir istasyon çalındı mı; çalmadan önce menü kapanmaz
 struct Ref { int c, i; };
 std::vector<Ref> items;  // açık istasyon listesinin satırları (Geri hariç)
 int menuCat = 0, listCursor = 0;
 uint32_t listTouched = 0;
-int mainEntries() { return cats.size() + CAT_OFS; }
+
+void buildMain() {
+  mainRows.clear();
+  if (started) {
+    mainRows.push_back({MK_CLOSE, 0});
+    mainRows.push_back({MK_FAVADD, 0});
+  }
+  mainRows.push_back({MK_FAVS, 0});
+  mainRows.push_back({MK_RECENT, 0});
+  for (int c = 0; c < (int)cats.size(); c++) mainRows.push_back({MK_CAT, c});
+  mainRows.push_back({MK_QUAKES, 0});
+  mainRows.push_back({MK_CLOCK, 0});
+  mainRows.push_back({MK_SETTINGS, 0});
+}
+int mainRowOf(MKind k, int c = 0) {
+  for (int i = 0; i < (int)mainRows.size(); i++)
+    if (mainRows[i].k == k && (k != MK_CAT || mainRows[i].c == c)) return i;
+  return 0;
+}
+int menuRows() {
+  switch (menu) {
+    case Menu::Main: return mainRows.size();
+    case Menu::Settings: return S_COUNT;
+    case Menu::Clock: return C_COUNT;
+    case Menu::Quakes: return qCount + 1;
+    default: return items.size() + 1;
+  }
+}
 
 char toastMsg[40] = "";  // istasyon kartının bilgi satırında kısa süreli mesaj
 uint32_t toastUntil = 0;
@@ -380,7 +561,7 @@ char info[40] = "";
 int bufPct = -1, wifiLevel = -1, shownMinute = -1;
 
 bool dStatus = true, dStation = true, dInfo = true, dSong = true, dVol = true,
-     dIndoor = true, dOutdoor = true, dMenu = false;
+     dWeather = true, dMenu = false;
 
 int rssiLevel() {
   if (WiFi.status() != WL_CONNECTED) return 0;
@@ -390,28 +571,29 @@ int rssiLevel() {
 
 // Üst bar: solda saat, ortada tarih, sağda Wi-Fi çubukları; altında kategori renginde ince çizgi.
 void drawStatus() {
-  static const char* const DAYS[] = {"Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"};
-  static const char* const MONTHS[] = {"Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
-                                       "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"};
-  tft.fillRect(0, 0, SW, 26, C_BG);
+  tft.fillRect(0, 0, SW, 14, C_BG);
   struct tm t;
   const bool synced = getLocalTime(&t, 0);
   char buf[32];
   useFont(F_BOLD);
   if (synced) snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
   else strcpy(buf, "--:--");
-  text(buf, 8, 5, C_TEXT, C_BG);
-  if (synced) {
-    snprintf(buf, sizeof(buf), "%d %s %s", t.tm_mday, MONTHS[t.tm_mon], DAYS[t.tm_wday]);
+  text(buf, 3, 0, C_TEXT, C_BG);
+  if (synced) {  // kısa tarih: "30 Kasım"
+    snprintf(buf, sizeof(buf), "%d %s", t.tm_mday, MONTHS[t.tm_mon]);
     useFont(F_SMALL);
-    text(buf, SW / 2 + 6, 5, C_MUTED, C_BG, TC_DATUM);
+    text(buf, 72, 0, C_MUTED, C_BG, TC_DATUM);
   }
   for (int i = 0; i < 4; i++) {  // Wi-Fi gücü
-    const int h = 4 + i * 3, x = 214 + i * 6;
+    const int h = 3 + i * 2, x = 111 + i * 4;
     const uint16_t c = wifiLevel == 0 ? C_ERR : i < wifiLevel ? C_TEXT : C_DIM;
-    tft.fillRect(x, 18 - h, 4, h, c);
+    tft.fillRect(x, 11 - h, 3, h, c);
   }
-  tft.fillRect(0, 25, SW, 2, cats[selCat].color);
+  if (sleepUntil) {  // uyku zamanlayıcı açık: hilal
+    tft.fillCircle(103, 6, 4, C_MUTED);
+    tft.fillCircle(105, 4, 4, C_BG);
+  }
+  tft.fillRect(0, 13, SW, 1, cats[selCat].color);
 }
 
 void drawStar(int cx, int cy, int r, uint16_t c) {
@@ -429,47 +611,46 @@ void drawStar(int cx, int cy, int r, uint16_t c) {
 
 // İstasyon kartı: solda kategori renginde şerit, büyük ad; altında kategori, sıra ve şehir.
 // Seçili istasyon henüz çalmıyorsa (encoder'la gezilirken) ad sarı gösterilir.
-constexpr int CARD_X = 20;
+constexpr int CARD_X = 8;
 void drawStation() {
-  tft.fillRect(0, Y_STATION, SW, 58, C_BG);
+  tft.fillRect(0, Y_STATION, SW, 36, C_BG);
   const Category& c = cats[selCat];
   const Station& s = c.st[selIdx];
   const bool preview = selCat != cat || selIdx != idx;
-  tft.fillRoundRect(8, Y_STATION + 6, 4, 72, 2, c.color);
+  tft.fillRect(2, Y_STATION + 2, 3, 48, c.color);
   useFont(F_NAME);
   const bool fav = isFav(s.url);
-  text(fitText(tft, s.name, fav ? SW - CARD_X - 30 : SW - CARD_X - 8), CARD_X, Y_STATION + 4,
+  text(fitText(tft, s.name, fav ? SW - CARD_X - 14 : SW - CARD_X - 2), CARD_X, Y_STATION + 1,
        preview ? C_WARN : C_TEXT, C_BG);
-  if (fav) drawStar(226, Y_STATION + 18, 8, C_WARN);
+  if (fav) drawStar(SW - 6, Y_STATION + 9, 5, C_WARN);
   useFont(F_SMALL);
-  const String chip = fitText(tft, c.name, 92);
-  const int w = tft.textWidth(chip) + 16;
-  tft.drawRoundRect(CARD_X, Y_STATION + 35, w, 21, 10, c.color);
-  text(chip, CARD_X + w / 2, Y_STATION + 38, c.color, C_BG, TC_DATUM);
   char buf[12];
   snprintf(buf, sizeof(buf), "%d/%d", selIdx + 1, (int)c.st.size());
-  text(buf, CARD_X + w + 8, Y_STATION + 38, C_MUTED, C_BG);
-  const int used = CARD_X + w + 8 + tft.textWidth(buf) + 10;
-  if (s.city.length()) text(fitText(tft, s.city, SW - 10 - used), SW - 10, Y_STATION + 38, C_MUTED, C_BG, TR_DATUM);
+  const int nw = tft.textWidth(buf);
+  text(buf, SW - 2, Y_STATION + 21, C_MUTED, C_BG, TR_DATUM);
+  // kategori adı (kendi renginde), şehir varsa yanında
+  String sub = c.name;
+  if (s.city.length()) sub += " · " + s.city;
+  text(fitText(tft, sub, SW - CARD_X - nw - 6), CARD_X, Y_STATION + 21, c.color, C_BG);
 }
 
 // Bilgi satırı: biçim · bit hızı solda, yayın tamponu çubuğu sağda.
 void drawInfo() {
-  tft.fillRect(CARD_X, Y_STATION + 58, SW - CARD_X, 22, C_BG);
+  tft.fillRect(CARD_X, Y_STATION + 36, SW - CARD_X, 15, C_BG);
   const bool preview = selCat != cat || selIdx != idx;
   useFont(F_SMALL);
   if (millis() < toastUntil) {
-    text(toastMsg, CARD_X, Y_STATION + 60, C_WARN, C_BG);
+    text(fitText(tft, toastMsg, SW - CARD_X - 2), CARD_X, Y_STATION + 36, C_WARN, C_BG);
     return;
   }
   const char* s = preview ? "Seçiliyor…" : stream == Net::Connecting ? "Bağlanıyor…"
                 : stream == Net::Failed ? "Yayın yok" : info;
-  text(s, CARD_X, Y_STATION + 60, stream == Net::Failed && !preview ? C_ERR : C_MUTED, C_BG);
+  text(s, CARD_X, Y_STATION + 36, stream == Net::Failed && !preview ? C_ERR : C_MUTED, C_BG);
   if (!preview && stream == Net::Playing && bufPct >= 0) {
-    constexpr int X = 196, Y = Y_STATION + 67, W = 36, H = 6;
+    constexpr int X = SW - 24, Y = Y_STATION + 42, W = 22, H = 4;
     const uint16_t c = bufPct >= 50 ? C_OK : bufPct >= 20 ? C_WARN : C_ERR;
-    tft.fillRoundRect(X, Y, W, H, 3, C_LINE);
-    tft.fillRoundRect(X, Y, std::max(H, W * bufPct / 100), H, 3, c);
+    tft.fillRoundRect(X, Y, W, H, 2, C_LINE);
+    tft.fillRoundRect(X, Y, std::max(H, W * bufPct / 100), H, 2, c);
   }
 }
 
@@ -528,7 +709,7 @@ void updateSongLines() {
 void drawSong() {
   tft.fillRect(0, Y_SONG, SW, Y_VOL - Y_SONG - 2, C_BG);
   useFont(F_BOLD);
-  text(stream == Net::Playing ? "ŞİMDİ ÇALIYOR" : "YAYIN", 12, Y_SONG + 2, cats[cat].color, C_BG);
+  text(stream == Net::Playing ? "ŞİMDİ ÇALIYOR" : "YAYIN", 3, Y_SONG, cats[cat].color, C_BG);
   renderLine(lineA, sprA, SPR_A_Y);
   renderLine(lineB, sprB, SPR_B_Y);
   for (int i = 0; i < VU_BANDS; i++) vuShownH[i] = vuShownP[i] = -1;  // alan silindi, çubuklar baştan çizilsin
@@ -537,7 +718,7 @@ void drawSong() {
 // "ŞİMDİ ÇALIYOR" yazısının sağında 8 çubuk; solda kalın, sağda ince sesler.
 // Her bant kendi son tepe değerine göre ölçeklenir (yavaşça düşer), böylece tüm çubuklar hareketli kalır.
 // Çubuklar hızlı yükselir, yavaş iner; üstte tepe çizgisi bir süre asılı kalır.
-constexpr int VU_X = 146, VU_Y = Y_SONG + 2, VU_H = 17, VU_W = 8, VU_GAP = 3;
+constexpr int VU_X = 94, VU_Y = Y_SONG + 1, VU_H = 10, VU_W = 3, VU_GAP = 1;
 constexpr float VU_RANGE_DB = 30;
 uint32_t lastVu = 0, lastVuData = 0;
 
@@ -572,7 +753,7 @@ void tickVu() {
     const int x = VU_X + i * (VU_W + VU_GAP);
     tft.fillRect(x, VU_Y, VU_W, VU_H - h, C_BG);
     tft.fillRect(x, VU_Y + VU_H - h, VU_W, h, col);
-    if (p > h + 1) tft.fillRect(x, VU_Y + VU_H - p - 1, VU_W, 2, C_TEXT);
+    if (p > h + 1) tft.fillRect(x, VU_Y + VU_H - p - 1, VU_W, 1, C_TEXT);
   }
 }
 
@@ -604,27 +785,54 @@ void tickSong() {
 }
 
 // Menü satırı: simge, yazı, sağda sayı. sel ise satır vurgu renginde dolu çizilir.
-enum Icon { IC_BACK, IC_STAR, IC_STAR_OFF, IC_CLOCK, IC_DOT, IC_PLAY, IC_NONE };
+constexpr int MENU_ROW = 15;
+enum Icon { IC_BACK, IC_STAR, IC_STAR_OFF, IC_CLOCK, IC_DOT, IC_PLAY, IC_GEAR, IC_WAVE, IC_BELL, IC_MOON, IC_POWER, IC_NONE };
 void drawRow(int y, bool sel, uint16_t accent, Icon ic, const String& label, const String& right = "") {
-  constexpr int ROW = 19;
+  constexpr int ROW = MENU_ROW, CX = 8, CY = 7;
   const uint16_t bg = sel ? accent : C_BG, fg = sel ? C_BG : C_TEXT, ic_c = sel ? C_BG : accent;
-  if (sel) tft.fillRoundRect(4, y, SW - 8, ROW, 6, accent);
+  if (sel) tft.fillRoundRect(1, y, SW - 2, ROW, 4, accent);
   switch (ic) {
-    case IC_BACK: tft.fillTriangle(18, y + 4, 18, y + 14, 11, y + 9, ic_c); break;
-    case IC_STAR: drawStar(15, y + 9, 6, ic_c); break;
-    case IC_STAR_OFF: drawStar(15, y + 9, 6, ic_c); tft.fillCircle(15, y + 9, 2, bg); break;
+    case IC_BACK: tft.fillTriangle(CX + 3, y + CY - 4, CX + 3, y + CY + 4, CX - 3, y + CY, ic_c); break;
+    case IC_STAR: drawStar(CX, y + CY, 5, ic_c); break;
+    case IC_STAR_OFF: drawStar(CX, y + CY, 5, ic_c); tft.fillCircle(CX, y + CY, 1, bg); break;
     case IC_CLOCK:
-      tft.drawCircle(15, y + 9, 6, ic_c);
-      tft.drawLine(15, y + 9, 15, y + 5, ic_c);
-      tft.drawLine(15, y + 9, 18, y + 9, ic_c);
+      tft.drawCircle(CX, y + CY, 4, ic_c);
+      tft.drawLine(CX, y + CY, CX, y + CY - 3, ic_c);
+      tft.drawLine(CX, y + CY, CX + 2, y + CY, ic_c);
       break;
-    case IC_DOT: tft.fillCircle(15, y + 9, 4, ic_c); break;
-    case IC_PLAY: tft.fillTriangle(12, y + 5, 12, y + 14, 19, y + 9, ic_c); break;
+    case IC_DOT: tft.fillCircle(CX, y + CY, 3, ic_c); break;
+    case IC_PLAY: tft.fillTriangle(CX - 3, y + CY - 4, CX - 3, y + CY + 4, CX + 4, y + CY, ic_c); break;
+    case IC_GEAR:  // dişli: 8 diş, ortası delik
+      for (int a = 0; a < 8; a++)
+        tft.fillCircle(CX + cosf(a * PI / 4) * 4, y + CY + sinf(a * PI / 4) * 4, 1, ic_c);
+      tft.fillCircle(CX, y + CY, 3, ic_c);
+      tft.fillCircle(CX, y + CY, 1, bg);
+      break;
+    case IC_WAVE: {  // sismograf çizgisi
+      const int xs[] = {CX - 6, CX - 3, CX - 1, CX + 1, CX + 3, CX + 6}, ys[] = {0, 0, -5, 5, 0, 0};
+      for (int k = 0; k < 5; k++) tft.drawLine(xs[k], y + CY + ys[k], xs[k + 1], y + CY + ys[k + 1], ic_c);
+      break;
+    }
+    case IC_BELL:
+      tft.fillCircle(CX, y + CY - 1, 4, ic_c);
+      tft.fillRect(CX - 4, y + CY - 1, 9, 4, ic_c);
+      tft.fillRect(CX - 5, y + CY + 3, 11, 1, ic_c);
+      tft.fillCircle(CX, y + CY + 5, 1, ic_c);
+      break;
+    case IC_MOON:
+      tft.fillCircle(CX, y + CY, 5, ic_c);
+      tft.fillCircle(CX + 3, y + CY - 2, 4, bg);
+      break;
+    case IC_POWER:
+      tft.drawCircle(CX, y + CY + 1, 4, ic_c);
+      tft.fillRect(CX - 1, y + CY - 5, 3, 5, bg);
+      tft.drawFastVLine(CX, y + CY - 5, 6, ic_c);
+      break;
     case IC_NONE: break;
   }
-  const int rw = right.length() ? tft.textWidth(right) + 10 : 0;
-  text(fitText(tft, label, SW - 40 - rw), 26, y + 1, fg, bg);
-  if (rw) text(right, SW - 14, y + 1, sel ? C_BG : C_MUTED, bg, TR_DATUM);
+  const int rw = right.length() ? tft.textWidth(right) + 6 : 0;
+  text(fitText(tft, label, SW - 20 - rw), 16, y + 1, fg, bg);
+  if (rw) text(right, SW - 4, y + 1, sel ? C_BG : C_MUTED, bg, TR_DATUM);
 }
 
 String listTitle(int kind) {
@@ -635,73 +843,133 @@ uint16_t listColor(int kind) {
 }
 
 void menuHeader(const String& title, uint16_t color, int pos, int n) {
-  tft.fillRect(0, 28, SW, Y_VOL - 28 - 2, C_BG);
-  useFont(F_BOLD);
-  text(title, 12, 31, color, C_BG);
+  tft.fillRect(0, 15, SW, Y_VOL - 15 - 1, C_BG);
   useFont(F_SMALL);
   char buf[16];
-  snprintf(buf, sizeof(buf), "%d / %d", pos + 1, n);
-  text(buf, SW - 10, 31, C_MUTED, C_BG, TR_DATUM);
+  snprintf(buf, sizeof(buf), "%d/%d", pos + 1, n);
+  const int nw = tft.textWidth(buf);
+  text(buf, SW - 2, 16, C_MUTED, C_BG, TR_DATUM);
+  useFont(F_BOLD);
+  text(fitText(tft, title, SW - nw - 10), 3, 16, color, C_BG);
+  useFont(F_SMALL);
+  tft.drawFastHLine(0, 31, SW, C_LINE);
 }
 
-void menuHint(const char* hint) {
-  text(hint, SW / 2, 174, C_DIM, C_BG, TC_DATUM);
-}
-
-// Menü (ana menü ya da istasyon listesi); istasyon kartı ve şarkı alanının üstüne çizilir.
+// Menü (ana menü, istasyon listesi ya da ayarlar); istasyon kartı ve şarkı alanının üstüne çizilir.
 void drawMenu() {
-  constexpr int Y0 = 52, ROW = 19, ROWS = 6, SEP_GAP = 7;
-  const bool isMain = menu == Menu::Main;
-  const int n = isMain ? mainEntries() : items.size() + 1;
+  constexpr int Y0 = 34, ROW = MENU_ROW, ROWS = 5, SEP_GAP = 4;
+  const bool isMain = menu == Menu::Main, isSet = menu == Menu::Settings, isClock = menu == Menu::Clock,
+             isQuake = menu == Menu::Quakes;
+  const int n = menuRows();
   const int top = std::max(0, std::min(listCursor - ROWS / 2, n - ROWS));
-  menuHeader(isMain ? String("MENÜ") : listTitle(menuCat), isMain ? C_TEXT : listColor(menuCat), listCursor, n);
-  if (!isMain && items.empty())
-    text(menuCat == LIST_FAV ? "Henüz favori yok" : "Henüz kayıt yok", SW / 2, 110, C_MUTED, C_BG, TC_DATUM);
+  const int firstCat = mainRowOf(MK_CAT, 0);
+  const String title = isMain ? String("MENÜ") : isSet ? String("AYARLAR") : isClock ? String("SAAT / ALARM")
+                     : isQuake ? String("SON DEPREMLER") : listTitle(menuCat);
+  menuHeader(title, isQuake ? RGB(0xFB7185) : menu == Menu::Stations ? listColor(menuCat) : C_TEXT, listCursor, n);
+  if (menu == Menu::Stations && items.empty())
+    text(menuCat == LIST_FAV ? "Henüz favori yok" : "Henüz kayıt yok", SW / 2, 72, C_MUTED, C_BG, TC_DATUM);
+  if (isQuake && !qCount)
+    text(qLoaded ? "Kayıt yok" : "Veri bekleniyor…", SW / 2, 72, C_MUTED, C_BG, TC_DATUM);
   for (int r = 0; r < ROWS && top + r < n; r++) {
     const int i = top + r;
     // Ana menüde üst satırlar ile kategoriler arasında boşluk ve çizgi
-    const int gap = isMain && i >= CAT_OFS && top < CAT_OFS ? SEP_GAP : 0, y = Y0 + r * ROW + gap;
-    if (gap && i == CAT_OFS) tft.drawFastHLine(12, y - SEP_GAP / 2 - 1, SW - 24, C_DIM);
+    const int gap = isMain && firstCat > 0 && i >= firstCat && top < firstCat ? SEP_GAP : 0, y = Y0 + r * ROW + gap;
+    if (gap && i == firstCat) tft.drawFastHLine(6, y - SEP_GAP / 2 - 1, SW - 12, C_DIM);
     const bool sel = i == listCursor;
     if (isMain) {
-      if (i == M_CLOSE) drawRow(y, sel, C_MUTED, IC_BACK, "Kapat");
-      else if (i == M_FAVADD) {
-        const bool fav = isFav(cats[cat].st[idx].url);
-        drawRow(y, sel, C_WARN, fav ? IC_STAR_OFF : IC_STAR, fav ? "Favoriden çıkar" : "Favoriye ekle");
-      } else if (i == M_FAVS) drawRow(y, sel, C_WARN, IC_STAR, "Favoriler", String(countLines(favs)));
-      else if (i == M_RECENT) drawRow(y, sel, C_MUTED, IC_CLOCK, "Son Dinlenenler", String(countLines(recents)));
-      else {
-        const int c = i - CAT_OFS;
-        drawRow(y, sel, cats[c].color, c == cat ? IC_PLAY : IC_DOT, cats[c].name, String(cats[c].st.size()));
+      const MRow& m = mainRows[i];
+      switch (m.k) {
+        case MK_CLOSE: drawRow(y, sel, C_MUTED, IC_BACK, "Kapat"); break;
+        case MK_FAVADD: {
+          const bool fav = isFav(cats[cat].st[idx].url);
+          drawRow(y, sel, C_WARN, fav ? IC_STAR_OFF : IC_STAR, fav ? "Favoriden çıkar" : "Favoriye ekle");
+          break;
+        }
+        case MK_FAVS: drawRow(y, sel, C_WARN, IC_STAR, "Favoriler", String(countLines(favs))); break;
+        case MK_RECENT: drawRow(y, sel, C_MUTED, IC_CLOCK, "Son Dinlenenler", String(countLines(recents))); break;
+        case MK_CAT:
+          drawRow(y, sel, cats[m.c].color, started && m.c == cat ? IC_PLAY : IC_DOT, cats[m.c].name,
+                  String(cats[m.c].st.size()));
+          break;
+        case MK_QUAKES: drawRow(y, sel, RGB(0xFB7185), IC_WAVE, "Son Depremler"); break;
+        case MK_CLOCK: {
+          char buf[8] = "";
+          if (cfg.alarmOn) snprintf(buf, sizeof(buf), "%02d:%02d", cfg.alarmMin / 60, cfg.alarmMin % 60);
+          drawRow(y, sel, RGB(0xA78BFA), IC_BELL, "Saat / Alarm", buf);
+          break;
+        }
+        case MK_SETTINGS: drawRow(y, sel, C_MUTED, IC_GEAR, "Ayarlar"); break;
+      }
+    } else if (isClock) {
+      char buf[12];
+      switch (i) {
+        case C_BACK: drawRow(y, sel, C_MUTED, IC_BACK, "Geri"); break;
+        case C_SLEEP:
+          if (sleepUntil) snprintf(buf, sizeof(buf), "%d dk", sleepLeftMin());
+          else strcpy(buf, "Kapalı");
+          drawRow(y, sel, RGB(0x60A5FA), IC_MOON, "Uyku", buf);
+          break;
+        case C_ALARM: drawRow(y, sel, RGB(0xA78BFA), IC_BELL, "Alarm", cfg.alarmOn ? "Açık" : "Kapalı"); break;
+        case C_ATIME:
+          snprintf(buf, sizeof(buf), "%02d:%02d", cfg.alarmMin / 60, cfg.alarmMin % 60);
+          if (editTime) drawRow(y, true, C_WARN, IC_CLOCK, "Çevir:", buf);
+          else drawRow(y, sel, RGB(0xA78BFA), IC_CLOCK, "Alarm saati", buf);
+          break;
+        case C_OFF: drawRow(y, sel, C_ERR, IC_POWER, "Radyoyu kapat"); break;
+      }
+    } else if (isQuake) {
+      if (i == 0) {
+        drawRow(y, sel, C_MUTED, IC_BACK, "Geri");
+      } else {
+        const Quake& q = qList[i - 1];
+        String a, b;
+        splitPlace(q.place, a, b);
+        char mag[8], age[12];
+        snprintf(mag, sizeof(mag), "%.1f ", q.mag);
+        ageText(q.when, age, sizeof(age));
+        drawRow(y, sel, magColor(q.mag), IC_DOT, String(mag) + (b.length() ? b : a), age);
+      }
+    } else if (isSet) {
+      static const char* const VCAP_TXT[] = {"21", "18", "15", "12"};
+      switch (i) {
+        case S_BACK: drawRow(y, sel, C_MUTED, IC_BACK, "Geri"); break;
+        case S_BRIGHT: drawRow(y, sel, RGB(0x22D3EE), IC_DOT, "Parlaklık", BRIGHT_TXT[cfg.bright]); break;
+        case S_NIGHT: drawRow(y, sel, RGB(0xA78BFA), IC_DOT, "Gece karartma", cfg.nightDim ? "Açık" : "Kapalı"); break;
+        case S_VOLCAP: drawRow(y, sel, C_OK, IC_DOT, "En yüksek ses", VCAP_TXT[cfg.volCap]); break;
+        case S_BOOT: drawRow(y, sel, C_WARN, IC_DOT, "Açılışta", cfg.bootPlay ? "Son istasyon" : "Menü"); break;
+        case S_QUAKE: drawRow(y, sel, RGB(0xFB7185), IC_WAVE, "Deprem uyarısı", QUAKE_TXT[cfg.quakeLvl]); break;
+        case S_IP:
+          drawRow(y, sel, C_MUTED, IC_DOT, "IP",
+                  WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("Bağlı değil"));
+          break;
       }
     } else if (i == 0) {
       drawRow(y, sel, C_MUTED, IC_BACK, "Geri");
     } else {
       const Ref& ref = items[i - 1];
       const Station& st = cats[ref.c].st[ref.i];
-      const bool playing = ref.c == cat && ref.i == idx;
+      const bool playing = started && ref.c == cat && ref.i == idx;
       const bool fav = isFav(st.url);  // fontta ★ yok; sağda yer ayrılıp yıldız çizilir
       drawRow(y, sel, cats[ref.c].color, playing ? IC_PLAY : menuCat < 0 ? IC_DOT : IC_NONE, st.name,
               fav ? "    " : "");
-      if (fav) drawStar(SW - 18, y + 9, 6, sel ? C_BG : C_WARN);
+      if (fav) drawStar(SW - 8, y + 7, 5, sel ? C_BG : C_WARN);
     }
   }
-  menuHint("Çevir: seç   ·   Bas: tamam");
 }
 
 void drawVol() {
-  tft.fillRect(0, Y_VOL, SW, 24, C_BG);
+  tft.fillRect(0, Y_VOL, SW, 13, C_BG);
   const uint16_t ic = shownVol ? C_MUTED : C_DIM;  // hoparlör simgesi
-  tft.fillRect(10, Y_VOL + 8, 5, 8, ic);
-  tft.fillTriangle(14, Y_VOL + 8, 21, Y_VOL + 2, 21, Y_VOL + 21, ic);
-  tft.fillTriangle(14, Y_VOL + 8, 21, Y_VOL + 21, 14, Y_VOL + 15, ic);
-  constexpr int X = 32, W = 168, H = 8;
-  tft.fillRoundRect(X, Y_VOL + 8, W, H, 4, C_LINE);
-  if (shownVol) tft.fillRoundRect(X, Y_VOL + 8, std::max(H, W * shownVol / VOL_MAX), H, 4, cats[cat].color);
+  tft.fillRect(3, Y_VOL + 4, 3, 5, ic);
+  tft.fillTriangle(5, Y_VOL + 4, 9, Y_VOL + 1, 9, Y_VOL + 11, ic);
+  tft.fillTriangle(5, Y_VOL + 4, 9, Y_VOL + 11, 5, Y_VOL + 8, ic);
+  constexpr int X = 14, W = 92, H = 5;
+  tft.fillRoundRect(X, Y_VOL + 4, W, H, 2, C_LINE);
+  if (shownVol) tft.fillRoundRect(X, Y_VOL + 4, std::max(H, W * std::min(shownVol, volCap()) / volCap()), H, 2, cats[cat].color);
   useFont(F_BOLD);
   char buf[8];
   snprintf(buf, sizeof(buf), "%d", shownVol);
-  text(buf, SW - 8, Y_VOL + 3, C_TEXT, C_BG, TR_DATUM);
+  text(buf, SW - 2, Y_VOL, C_TEXT, C_BG, TR_DATUM);
 }
 
 uint16_t tempColor(float t) {
@@ -725,130 +993,44 @@ void drawCard(int x, const char* label, const char* value, uint16_t col, const S
   text(fitText(tft, sub, W - 10), x + W / 2, Y_CARDS + 72, C_MUTED, C_PANEL, TC_DATUM);
 }
 
-void drawIndoor() {
-  char buf[16];
-  if (indoorPage == 2) {  // bugünkü dinleme: saat:dakika ve şarkı sayısı
-    const uint32_t min = listenMs / 60000;
-    snprintf(buf, sizeof(buf), "%u:%02u", (unsigned)(min / 60), (unsigned)(min % 60));
-    char sub[32];
-    snprintf(sub, sizeof(sub), "Bugün · %u şarkı", (unsigned)songCount);
+// Ev simgesi (iç ortam): çatı, gövde, kapı. (x, y) gövdenin üst ortası.
+void drawHouse(int x, int y, uint16_t c) {
+  tft.fillTriangle(x - 9, y, x + 9, y, x, y - 8, c);
+  tft.fillRect(x - 6, y, 13, 9, c);
+  tft.fillRect(x - 2, y + 4, 4, 5, C_PANEL);
+}
+
+// Nem simgesi: damla, içinde parlama.
+void drawDrop(int cx, int cy, int r, uint16_t c) {
+  tft.fillCircle(cx, cy, r, c);
+  tft.fillTriangle(cx - r, cy - 2, cx + r, cy - 2, cx, cy - r * 2 - 4, c);
+  tft.fillCircle(cx - r / 2 + 1, cy - 1, std::max(2, r / 4), RGB(0xBFDFFF));
+}
+
+// Alt kart (iç ortam, DHT11): solda ev simgesi, sıcaklık ve "İç ortam"; sağda damla ve nem.
+void drawWeather() {
+  portENTER_CRITICAL(&inMux);
+  const Indoor o = indoor;
+  portEXIT_CRITICAL(&inMux);
+  constexpr int X = 1, W = SW - 2, H = SH - Y_CARDS - 1, Y = Y_CARDS, DIV = X + W - 34, HX = X + W - 17;
+  tft.fillRoundRect(X, Y, W, H, 5, C_PANEL);
+  if (!o.valid) {
     useFont(F_SMALL);
-    if (tft.textWidth(sub) > 101) snprintf(sub, sizeof(sub), "%u şarkı", (unsigned)songCount);
-    drawCard(6, "DİNLEME", buf, cats[cat].color, sub);
-  } else if (isnan(tempC)) {
-    drawCard(6, "İÇERİ", "--", C_DIM, "Sensör yok");
-  } else if (indoorPage == 1) {
-    snprintf(buf, sizeof(buf), "%%%.0f", hum);
-    drawCard(6, "İÇERİ", buf, RGB(0x4DA3FF), "Nem");
-  } else {
-    tempText(tempC, buf, sizeof(buf));
-    drawCard(6, "İÇERİ", buf, tempColor(tempC), "Sıcaklık");
-  }
-}
-
-// WMO hava kodları (Open-Meteo) → simge grubu ve Türkçe açıklama
-enum Wx { SUN, PARTLY, CLOUD, FOG, DRIZZLE, RAIN, SNOW, STORM };
-Wx wxGroup(int c) {
-  if (c == 0) return SUN;
-  if (c <= 2) return PARTLY;
-  if (c == 3) return CLOUD;
-  if (c <= 48) return FOG;
-  if (c <= 57) return DRIZZLE;
-  if (c <= 67 || (c >= 80 && c <= 82)) return RAIN;
-  if (c <= 77 || c == 85 || c == 86) return SNOW;
-  return STORM;
-}
-const char* wxText(int c) {
-  switch (wxGroup(c)) {
-    case SUN: return "Açık";
-    case PARTLY: return c == 1 ? "Az bulutlu" : "Parçalı bulutlu";
-    case CLOUD: return "Kapalı";
-    case FOG: return "Sisli";
-    case DRIZZLE: return "Çisenti";
-    case RAIN: return c >= 80 ? "Sağanak" : "Yağmurlu";
-    case SNOW: return "Karlı";
-    default: return "Fırtına";
-  }
-}
-
-void drawCloud(int x, int y, uint16_t c) {
-  tft.fillCircle(x - 6, y + 2, 5, c);
-  tft.fillCircle(x + 1, y - 2, 7, c);
-  tft.fillCircle(x + 8, y + 2, 5, c);
-  tft.fillRect(x - 6, y + 2, 14, 6, c);
-}
-
-void drawSun(int x, int y, int r) {
-  const uint16_t c = C_WARN;
-  for (int a = 0; a < 8; a++) {
-    const float t = a * PI / 4;
-    tft.drawLine(x + cosf(t) * (r + 3), y + sinf(t) * (r + 3), x + cosf(t) * (r + 6), y + sinf(t) * (r + 6), c);
-  }
-  tft.fillCircle(x, y, r, c);
-}
-
-void drawWxIcon(int x, int y, int code, bool day) {
-  const uint16_t cloud = RGB(0xC9D1DC), dark = RGB(0x7C8798), blue = RGB(0x4DA3FF);
-  switch (wxGroup(code)) {
-    case SUN:
-      if (day) drawSun(x, y, 6);
-      else { tft.fillCircle(x, y, 8, RGB(0xE5E7EB)); tft.fillCircle(x + 4, y - 3, 7, C_PANEL); }
-      break;
-    case PARTLY:
-      if (day) drawSun(x - 5, y - 5, 4);
-      else { tft.fillCircle(x - 5, y - 5, 6, RGB(0xE5E7EB)); tft.fillCircle(x - 2, y - 7, 5, C_PANEL); }
-      drawCloud(x + 2, y + 3, cloud);
-      break;
-    case CLOUD: drawCloud(x, y, cloud); break;
-    case FOG:
-      for (int i = 0; i < 3; i++) tft.fillRoundRect(x - 10 + (i % 2) * 3, y - 6 + i * 6, 18, 3, 1, dark);
-      break;
-    case DRIZZLE:
-    case RAIN:
-      drawCloud(x, y - 4, cloud);
-      for (int i = -1; i <= 1; i++) tft.drawLine(x + i * 6, y + 7, x + i * 6 - 2, y + 12, blue);
-      break;
-    case SNOW:
-      drawCloud(x, y - 4, cloud);
-      for (int i = -1; i <= 1; i++) tft.fillCircle(x + i * 6, y + 10, 1, C_TEXT);
-      break;
-    default:
-      drawCloud(x, y - 4, dark);
-      tft.fillTriangle(x + 1, y + 2, x - 4, y + 10, x, y + 9, C_WARN);
-      tft.fillTriangle(x, y + 7, x + 4, y + 7, x - 2, y + 15, C_WARN);
-  }
-}
-
-// Tahmin günü: üstte gün adı, solda büyük en yüksek sıcaklık, sağda simge ve altında en düşük, en altta durum.
-void drawForecast(int x, const DayWx& d, bool tomorrow) {
-  static const char* const DAYS_UP[] = {"PAZAR", "PAZARTESİ", "SALI", "ÇARŞAMBA", "PERŞEMBE", "CUMA", "CUMARTESİ"};
-  constexpr int W = 111, H = 96;
-  tft.fillRoundRect(x, Y_CARDS, W, H, 10, C_PANEL);
-  useFont(F_BOLD);
-  text(tomorrow ? "YARIN" : DAYS_UP[d.wday], x + 10, Y_CARDS + 7, C_MUTED, C_PANEL);
-  char buf[8];
-  tempText(d.hi, buf, sizeof(buf));
-  useFont(F_BIG);
-  text(buf, x + 8, Y_CARDS + 28, tempColor(d.hi), C_PANEL);
-  drawWxIcon(x + 90, Y_CARDS + 40, d.code, true);
-  tempText(d.lo, buf, sizeof(buf));
-  useFont(F_SMALL);
-  text(buf, x + 90, Y_CARDS + 54, RGB(0x60A5FA), C_PANEL, TC_DATUM);
-  text(fitText(tft, wxText(d.code), W - 10), x + W / 2, Y_CARDS + 72, C_MUTED, C_PANEL, TC_DATUM);
-}
-
-void drawOutdoor() {
-  portENTER_CRITICAL(&wxMux);
-  const Outdoor o = outdoor;
-  portEXIT_CRITICAL(&wxMux);
-  if (outdoorPage > 0 && outdoorPage <= o.nDays) {
-    drawForecast(123, o.days[outdoorPage - 1], outdoorPage == 1);
+    text(o.failed ? "Sensör yok" : "Ölçülüyor…", SW / 2, Y + 8, o.failed ? C_ERR : C_MUTED, C_PANEL, TC_DATUM);
     return;
   }
-  char buf[8];
-  tempText(o.valid ? o.t : NAN, buf, sizeof(buf));
-  drawCard(123, "DIŞARI", buf, o.valid ? tempColor(o.t) : C_DIM, o.valid ? wxText(o.code) : "Bekleniyor…");
-  if (o.valid) drawWxIcon(123 + 92, Y_CARDS + 16, o.code, o.day);
+  drawHouse(X + 14, Y + 13, RGB(0xC9D1DC));
+  char buf[16];
+  tempText(o.t, buf, sizeof(buf));
+  useFont(F_MED);
+  text(buf, X + 30, Y + 0, tempColor(o.t), C_PANEL);
+  useFont(F_SMALL);
+  text(fitText(tft, "İç ortam", DIV - X - 33), X + 30, Y + 15, C_MUTED, C_PANEL);
+  tft.drawFastVLine(DIV, Y + 4, H - 8, C_LINE);
+  drawDrop(HX, Y + 10, 3, RGB(0x4DA3FF));
+  if (isnan(o.rh)) strcpy(buf, "--");
+  else snprintf(buf, sizeof(buf), "%%%.0f", o.rh);
+  text(buf, HX, Y + 15, C_TEXT, C_PANEL, TC_DATUM);
 }
 
 void updateDisplay() {
@@ -861,45 +1043,24 @@ void updateDisplay() {
     if (dSong)    { dSong = false;    drawSong();    return; }
   }
   if (dVol)     { dVol = false;     drawVol();     return; }
-  if (dIndoor)  { dIndoor = false;  drawIndoor();  return; }
-  if (dOutdoor) { dOutdoor = false; drawOutdoor(); return; }
+  if (dWeather) { dWeather = false; drawWeather(); return; }
   tickSong();
   tickVu();
 }
 
-// Saniyede bir: dakika değişti mi, Wi-Fi gücü, yayın bilgisi/tampon, gece karartma. 4 s'de bir içeri kartı.
-uint32_t lastTick = 0, shownOutdoorVer = 0;
+// Saniyede bir: dakika değişti mi, Wi-Fi gücü, yayın bilgisi/tampon, gece karartma; yeni hava verisi.
+uint32_t lastTick = 0, shownIndoorVer = 0;
 void tickStatus() {
   const uint32_t now = millis();
   if (toastUntil && now >= toastUntil) { toastUntil = 0; dInfo = true; }
-  if (now - lastIndoorFlip >= 4000) {
-    lastIndoorFlip = now;
-    indoorPage = (indoorPage + 1) % 3;
-    if (indoorPage == 1 && isnan(hum)) indoorPage = 2;  // sensör yoksa nem sayfası atlanır
-    dIndoor = true;
-  }
-  if (now - lastOutdoorFlip >= (outdoorPage == 0 ? 8000u : 4000u)) {
-    lastOutdoorFlip = now;
-    portENTER_CRITICAL(&wxMux);
-    const int n = outdoor.nDays;
-    portEXIT_CRITICAL(&wxMux);
-    const int next = (outdoorPage + 1) % (n + 1);
-    if (next != outdoorPage) { outdoorPage = next; dOutdoor = true; }
-  }
-  if (outdoorVer != shownOutdoorVer) { shownOutdoorVer = outdoorVer; dOutdoor = true; }
+  if (indoorVer != shownIndoorVer) { shownIndoorVer = indoorVer; dWeather = true; }
   if (now - lastTick < 1000) return;
-  const uint32_t dt = now - lastTick;
   lastTick = now;
-  if (stream == Net::Playing && dt < 5000) listenMs += dt;
-  if (listenMs / 1000 - savedSec >= 300) saveStats();
   struct tm t;
   if (getLocalTime(&t, 0) && t.tm_min != shownMinute) {
     shownMinute = t.tm_min;
-    checkStatDay(t);
-    if (indoorPage == 2) dIndoor = true;
     dStatus = true;
-    const bool night = t.tm_hour >= NIGHT_FROM || t.tm_hour < NIGHT_TO;
-    ledcWrite(BL_CH, night ? BL_NIGHT : BL_DAY);
+    applyBacklight();
   }
   const int lv = rssiLevel();
   if (lv != wifiLevel) { wifiLevel = lv; dStatus = true; }
@@ -918,30 +1079,6 @@ void tickStatus() {
   }
 }
 
-// DHT11 en az 1 s aralık ister; 3 art arda hata olursa "--" gösterilir.
-uint32_t lastDht = 0;
-uint8_t dhtFails = 0;
-void pollDht() {
-  if (millis() - lastDht < 3000) return;
-  lastDht = millis();
-  const float h = dht.readHumidity(), t = dht.readTemperature();
-  if (isnan(h) || isnan(t)) {
-    if (dhtFails < 3 && ++dhtFails == 3) {
-      tempC = hum = NAN;
-      dIndoor = true;
-      Serial.println("[iklim] DHT11 okunamiyor");
-    }
-    return;
-  }
-  dhtFails = 0;
-  if (t != tempC || h != hum) {
-    tempC = t;
-    hum = h;
-    dIndoor = true;
-    Serial.printf("[iklim] %.0f C  %.0f %%\n", t, h);
-  }
-}
-
 int wrap(int v, int n) { return ((v % n) + n) % n; }
 
 void setStream(Net s) {
@@ -952,6 +1089,10 @@ void setStream(Net s) {
 
 void play(int c, int i) {
   i = wrap(i, cats[c].st.size());
+  if (!started) {
+    started = true;
+    buildMain();  // artık Kapat ve Favoriye ekle satırları da var
+  }
   cat = selCat = c;
   idx = selIdx = i;
   lastIdxOfCat[c] = i;
@@ -963,7 +1104,7 @@ void play(int c, int i) {
   dStatus = dStation = dVol = true;
   setStream(Net::Connecting);
   // connecttohost birkaç saniye bloklar; "Bağlanıyor" önce ekrana çıksın
-  if (menu == Menu::None)
+  if (menu == Menu::None && !ov.active && !standby)
     while (dStatus || dStation || dInfo || dSong) updateDisplay();
   const Station& s = cats[c].st[i];
   Serial.printf("[radyo] %s %d/%d %s\n", cats[c].name.c_str(), i + 1, (int)cats[c].st.size(), s.name.c_str());
@@ -975,6 +1116,7 @@ void play(int c, int i) {
 // Wi-Fi yüzünden düşen yayın, Wi-Fi geri gelince kendiliğinden yeniden başlatılır.
 bool failedNoWifi = false;
 void pollStream() {
+  if (!started || standby) return;
   const bool online = WiFi.status() == WL_CONNECTED;
   if (stream == Net::Connecting) {
     if (gotFormat) setStream(Net::Playing);
@@ -1079,9 +1221,60 @@ void openStations(int kind) {
   dMenu = true;
 }
 
+void openSettings() {
+  menu = Menu::Settings;
+  listCursor = S_BRIGHT;
+  listTouched = millis();
+  dMenu = true;
+}
+
+void openClock() {
+  menu = Menu::Clock;
+  listCursor = C_SLEEP;
+  editTime = false;
+  listTouched = millis();
+  dMenu = true;
+}
+
+void openQuakes() {
+  menu = Menu::Quakes;
+  listCursor = qCount ? 1 : 0;
+  listTouched = millis();
+  dMenu = true;
+}
+
+int lastVol = -1;  // pot okumasının son seviyesi; -1 = yeniden hesapla
+void changeSetting(int row) {
+  switch (row) {
+    case S_BRIGHT: cfg.bright = (cfg.bright + 1) % 4; applyBacklight(); break;
+    case S_NIGHT: cfg.nightDim = !cfg.nightDim; applyBacklight(); break;
+    case S_VOLCAP: cfg.volCap = (cfg.volCap + 1) % 4; lastVol = -1; break;  // pot yeni tavana göre okunur
+    case S_BOOT: cfg.bootPlay = !cfg.bootPlay; break;
+    case S_QUAKE: cfg.quakeLvl = (cfg.quakeLvl + 1) % 5; break;
+    case S_IP: return;  // yalnız bilgi
+  }
+  saveCfg();
+  dMenu = true;
+}
+
+// Uyku zamanlayıcı: her basışta Kapalı → 15 → 30 → 60 → 90 dk → Kapalı
+constexpr int SLEEP_OPTS[] = {0, 15, 30, 60, 90};
+int sleepOpt = 0;
+void cycleSleep() {
+  sleepOpt = (sleepOpt + 1) % 5;
+  sleepUntil = SLEEP_OPTS[sleepOpt] ? millis() + SLEEP_OPTS[sleepOpt] * 60000UL : 0;
+  if (sleepUntil == 0 && sleepOpt) sleepUntil = 1;
+  Serial.printf("[uyku] %d dk\n", SLEEP_OPTS[sleepOpt]);
+  dStatus = dMenu = true;
+}
+
+void enterStandby();
+void openOverlay(const Quake& q, bool alarm);
+
 void closeMenu() {
+  if (editTime) { editTime = false; saveCfg(); }
   menu = Menu::None;
-  tft.fillRect(0, 28, SW, Y_VOL - 28 - 2, C_BG);
+  tft.fillRect(0, 15, SW, Y_VOL - 15 - 1, C_BG);
   dStation = dInfo = dSong = true;
 }
 
@@ -1107,8 +1300,11 @@ void onTurn(int steps) {
   }
   listTouched = millis();
   dMenu = true;
-  const int n = menu == Menu::Main ? mainEntries() : items.size() + 1;
-  listCursor = wrap(listCursor + steps, n);
+  if (menu == Menu::Clock && editTime) {
+    cfg.alarmMin = wrap(cfg.alarmMin + steps * 5, 24 * 60);
+    return;
+  }
+  listCursor = wrap(listCursor + steps, menuRows());
 }
 
 void nextCategory() {
@@ -1117,23 +1313,55 @@ void nextCategory() {
 }
 
 void onPress() {
-  static const char* const MENUS[] = {"calarken", "menu", "istasyonlar"};
+  static const char* const MENUS[] = {"calarken", "menu", "istasyonlar", "ayarlar", "saat", "depremler"};
   Serial.printf("[tus] bas (%s, satir %d)\n", MENUS[(int)menu], listCursor);
   listTouched = millis();
   switch (menu) {
     case Menu::None:
-      openMain(cat + CAT_OFS);  // imleç çalan kategoride: bir bas daha = o kategorinin istasyonları
+      openMain(mainRowOf(MK_CAT, cat));  // imleç çalan kategoride: bir bas daha = o kategorinin istasyonları
       break;
-    case Menu::Main:
-      if (listCursor == M_CLOSE) closeMenu();
-      else if (listCursor == M_FAVADD) { closeMenu(); favToggle(cat, idx); }
-      else if (listCursor == M_FAVS) openStations(LIST_FAV);
-      else if (listCursor == M_RECENT) openStations(LIST_RECENT);
-      else openStations(listCursor - CAT_OFS);
+    case Menu::Main: {
+      const MRow m = mainRows[listCursor];
+      switch (m.k) {
+        case MK_CLOSE: closeMenu(); break;
+        case MK_FAVADD: closeMenu(); favToggle(cat, idx); break;
+        case MK_FAVS: openStations(LIST_FAV); break;
+        case MK_RECENT: openStations(LIST_RECENT); break;
+        case MK_CAT: openStations(m.c); break;
+        case MK_QUAKES: openQuakes(); break;
+        case MK_CLOCK: openClock(); break;
+        case MK_SETTINGS: openSettings(); break;
+      }
+      break;
+    }
+    case Menu::Clock:
+      dMenu = true;
+      switch (listCursor) {
+        case C_BACK: openMain(mainRowOf(MK_CLOCK)); break;
+        case C_SLEEP: cycleSleep(); break;
+        case C_ALARM: cfg.alarmOn = !cfg.alarmOn; saveCfg(); break;
+        case C_ATIME:
+          editTime = !editTime;
+          if (!editTime) {
+            saveCfg();
+            if (!cfg.alarmOn) { cfg.alarmOn = true; saveCfg(); }  // saat ayarlandıysa alarm açılır
+          }
+          break;
+        case C_OFF: enterStandby(); break;
+      }
+      break;
+    case Menu::Quakes:
+      if (listCursor == 0) openMain(mainRowOf(MK_QUAKES));
+      else openOverlay(qList[listCursor - 1], false);
+      break;
+    case Menu::Settings:
+      if (listCursor == S_BACK) openMain(mainRowOf(MK_SETTINGS));
+      else changeSetting(listCursor);
       break;
     case Menu::Stations:
       if (listCursor == 0) {
-        openMain(menuCat == LIST_FAV ? M_FAVS : menuCat == LIST_RECENT ? M_RECENT : menuCat + CAT_OFS);
+        openMain(menuCat == LIST_FAV ? mainRowOf(MK_FAVS) : menuCat == LIST_RECENT ? mainRowOf(MK_RECENT)
+                                                                                     : mainRowOf(MK_CAT, menuCat));
       } else {
         const Ref r = items[listCursor - 1];
         closeMenu();
@@ -1164,11 +1392,16 @@ void IRAM_ATTR encIsr() {
   portEXIT_CRITICAL_ISR(&encMux);
 }
 
-void pollEncoder() {
+int takeSteps() {
   portENTER_CRITICAL(&encMux);
   const int n = encSteps;
   encSteps = 0;
   portEXIT_CRITICAL(&encMux);
+  return n;
+}
+
+void pollEncoder() {
+  const int n = takeSteps();
   if (n) onTurn(ENC_REVERSE ? -n : n);
 }
 
@@ -1191,7 +1424,7 @@ void pollNavigation() {
   pollEncoder();
   if (pollButton()) onPress();
   if (menu != Menu::None) {
-    if (millis() - listTouched > MENU_TIMEOUT_MS) closeMenu();
+    if (started && millis() - listTouched > MENU_TIMEOUT_MS) closeMenu();
   } else if ((selCat != cat || selIdx != idx) && millis() - selMoved > PREVIEW_MS) {
     play(selCat, selIdx);
   }
@@ -1200,8 +1433,32 @@ void pollNavigation() {
 // Pot: I2S çalışırken okumaların bir kısmı sahte geliyor (hem 0 hem 4095 görüldü).
 // İki yöndeki sıçramayı da elemek için 15 okumanın ortancası, sonra son 5 değerin ortancası alınır.
 // Seviye ancak ham değer mevcut seviyenin aralığından HYST kadar taşınca değişir; sınırda 10↔11 titremez.
-constexpr int VOL_STEP = 4096 / (VOL_MAX + 1), VOL_HYST = 70;
-int lastVol = -1;
+// Potun tam turu 0..volCap() (Ayarlar → En yüksek ses) aralığına yayılır.
+constexpr int VOL_HYST = 70;
+// Uygulanan ses = pot seviyesi; alarmda 30 s'de yavaşça açılır, uyku zamanlayıcının son 30 s'sinde kısılır.
+constexpr uint32_t RAMP_MS = 30000, FADE_MS = 30000;
+uint32_t rampStart = 0;
+int appliedVol = -1;
+void applyVol() {
+  if (lastVol < 0) return;
+  int v = lastVol;
+  const uint32_t now = millis();
+  if (rampStart) {
+    const uint32_t e = now - rampStart;
+    if (e >= RAMP_MS) rampStart = 0;
+    else v = std::min(v, 1 + (int)(lastVol * e / RAMP_MS));
+  }
+  if (sleepUntil) {
+    const int32_t left = (int32_t)(sleepUntil - now);
+    if (left < (int32_t)FADE_MS) v = v * std::max<int32_t>(0, left) / FADE_MS;
+  }
+  if (v == appliedVol) return;
+  appliedVol = v;
+  audio.setVolume(v);
+  shownVol = v;
+  dVol = true;
+}
+
 uint32_t lastPot = 0;
 int hist[5] = {0}, histIdx = 0;
 int median(int* v, int n) {
@@ -1218,14 +1475,333 @@ void pollPot() {
   int h[5];
   memcpy(h, hist, sizeof(h));
   const int raw = median(h, 5);
-  if (lastVol >= 0 && raw >= lastVol * VOL_STEP - VOL_HYST && raw < (lastVol + 1) * VOL_STEP + VOL_HYST) return;
-  const int vol = std::min<int>(raw / VOL_STEP, VOL_MAX);
+  const int cap = volCap(), step = 4096 / (cap + 1);
+  if (lastVol >= 0 && raw >= lastVol * step - VOL_HYST && raw < (lastVol + 1) * step + VOL_HYST) return;
+  const int vol = std::min(raw / step, cap);
   if (vol == lastVol) return;
   lastVol = vol;
-  audio.setVolume(vol);
-  shownVol = vol;
-  dVol = true;
-  Serial.printf("[ses] %d/%d\n", vol, VOL_MAX);
+  applyVol();
+  Serial.printf("[ses] %d/%d\n", vol, cap);
+}
+
+// ---- Açılış ekranı ----
+// Üstte TA2CAY, ortada büyük saat ve tarih, altta durum satırı ve iç sıcaklık / nem kartları.
+// Wi-Fi bağlanırken ve saat alınırken görünür; hazır olunca 4 s daha kalır (düğmeye basınca geçer).
+void splashTop() {
+  tft.fillScreen(C_BG);
+  useFont(F_SMALL);
+  text("İNTERNET RADYOSU", SW / 2, 2, C_MUTED, C_BG, TC_DATUM);
+  useFont(F_NAME);
+  text("TA2CAY", SW / 2, 16, C_TEXT, C_BG, TC_DATUM);
+  tft.fillRoundRect(SW / 2 - 16, 38, 32, 2, 1, RGB(0x22D3EE));
+}
+
+int splashMinute = -2;
+void splashClock() {
+  struct tm t;
+  const bool ok = getLocalTime(&t, 0);
+  const int m = ok ? t.tm_min : -1;
+  if (m == splashMinute) return;
+  splashMinute = m;
+  tft.fillRect(0, 42, SW, 66, C_BG);
+  char buf[32];
+  useFont(F_BIG);
+  if (ok) snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
+  else strcpy(buf, "--:--");
+  text(buf, SW / 2, 45, ok ? C_TEXT : C_DIM, C_BG, TC_DATUM);
+  if (!ok) return;
+  useFont(F_SMALL);
+  snprintf(buf, sizeof(buf), "%d %s %d", t.tm_mday, MONTHS[t.tm_mon], t.tm_year + 1900);
+  text(buf, SW / 2, 78, C_TEXT, C_BG, TC_DATUM);
+  text(DAYS[t.tm_wday], SW / 2, 92, C_MUTED, C_BG, TC_DATUM);
+}
+
+void splashStatus(const char* s, uint16_t dot) {
+  tft.fillRect(0, 110, SW, 16, C_BG);
+  useFont(F_SMALL);
+  const int x = (SW - tft.textWidth(s)) / 2 + 4;
+  tft.fillCircle(x - 7, 117, 2, dot);
+  text(s, x, 110, C_MUTED, C_BG);
+}
+
+// Açılış ekranında beklerken saat ve iç ortam kartı güncellenir. Düğmeye basılırsa true döner.
+uint32_t splashInVer = 0;
+bool splashIdle(uint32_t ms) {
+  const uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    if (indoorVer != splashInVer) { splashInVer = indoorVer; drawWeather(); }
+    splashClock();
+    if (pollButton()) return true;
+    delay(20);
+  }
+  return false;
+}
+
+void splash() {
+  splashTop();
+  splashClock();
+  drawWeather();
+  xTaskCreatePinnedToCore(climateTask, "iklim", 3072, nullptr, 1, nullptr, 0);
+  splashStatus("Wi-Fi bağlanıyor…", C_WARN);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("[net] baglaniyor");
+  for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED; i++) {
+    splashIdle(250);
+    Serial.print('.');
+  }
+  const bool online = WiFi.status() == WL_CONNECTED;
+  Serial.println(online ? " tamam" : " BASARISIZ");
+  if (!online) {  // modem kapalı mı, ağ görünüyor mu?
+    Serial.printf("[net] durum kodu %d\n", WiFi.status());
+    const int n = WiFi.scanNetworks();
+    for (int i = 0; i < n; i++)
+      Serial.printf("[net] ag: %s  %d dBm  kanal %d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
+  }
+  configTzTime(TZ_TR, "pool.ntp.org", "time.google.com");
+  xTaskCreatePinnedToCore(quakeTask, "deprem", 6144, nullptr, 1, nullptr, 0);
+  if (online) {
+    splashStatus("Saat alınıyor…", C_WARN);
+    struct tm t;
+    for (int i = 0; i < 40 && !getLocalTime(&t, 0); i++) splashIdle(200);
+  }
+  applyBacklight();
+  splashStatus(online ? "Hazır" : "Wi-Fi yok", online ? C_OK : C_ERR);
+  // İlk ölçüm gelsin (en çok 8 s), sonra en az 4 s görünsün
+  const uint32_t t0 = millis();
+  while (indoorVer == 0 && millis() - t0 < 8000)
+    if (splashIdle(100)) return;
+  splashIdle(4000);
+}
+
+// ---- Bekleme ekranı (radyo kapalı) ----
+// Açılış ekranının düzeni: TA2CAY, büyük saat, tarih, alarm satırı, iç ortam kartı. Bas = radyo açılır.
+bool standbyDirty = false;
+uint32_t standbyInVer = 0;
+
+void standbyLine() {
+  char buf[24];
+  if (cfg.alarmOn) snprintf(buf, sizeof(buf), "Alarm %02d:%02d", cfg.alarmMin / 60, cfg.alarmMin % 60);
+  else strcpy(buf, "Bas: radyoyu aç");
+  splashStatus(buf, cfg.alarmOn ? C_WARN : C_DIM);
+}
+
+void enterStandby() {
+  Serial.println("[uyku] radyo kapatildi, bekleme ekrani");
+  audio.stopSong();
+  if (editTime) { editTime = false; saveCfg(); }
+  menu = Menu::None;
+  sleepUntil = 0;
+  sleepOpt = 0;
+  rampStart = 0;
+  standby = standbyDirty = true;
+  applyBacklight();
+}
+
+void leaveStandby() {
+  standby = false;
+  appliedVol = -1;  // uyku sonunda ses 0'a inmişti
+  applyVol();
+  applyBacklight();
+  tft.fillScreen(C_BG);
+  dStatus = dVol = dWeather = true;
+  if (started) play(cat, idx);
+  else openMain(mainRowOf(MK_CAT, cat));
+}
+
+void pollStandby() {
+  if (standbyDirty) {
+    standbyDirty = false;
+    splashTop();
+    splashMinute = -2;
+    splashClock();
+    standbyLine();
+    drawWeather();
+    standbyInVer = indoorVer;
+    return;
+  }
+  splashClock();
+  if (indoorVer != standbyInVer) { standbyInVer = indoorVer; drawWeather(); }
+  takeSteps();  // beklemede çevirmenin işi yok
+  if (pollButton()) leaveStandby();
+}
+
+// ---- Deprem ekranı ----
+void openOverlay(const Quake& q, bool alarm) {
+  ov.active = true;
+  ov.alarm = alarm;
+  ov.drawn = false;
+  ov.q = q;
+  ov.until = alarm ? millis() + 60000 : 0;  // uyarı 1 dk sonra kendiliğinden kapanır
+}
+
+void drawQuakeScreen() {
+  const Quake& q = ov.q;
+  if (ov.alarm) ledcWrite(BL_CH, 255);
+  tft.fillScreen(C_BG);
+  const uint16_t head = ov.alarm ? C_ERR : C_PANEL;
+  tft.fillRect(0, 0, SW, 18, head);
+  useFont(F_BOLD);
+  text(ov.alarm ? "DEPREM!" : "DEPREM", SW / 2, 3, ov.alarm ? C_TEXT : RGB(0xFB7185), head, TC_DATUM);
+  char buf[40];
+  snprintf(buf, sizeof(buf), "%.1f", q.mag);
+  useFont(F_BIG);
+  text(buf, SW / 2, 24, magColor(q.mag), C_BG, TC_DATUM);
+  String a, b;
+  splitPlace(q.place, a, b);
+  useFont(F_BOLD);
+  text(fitText(tft, a, SW - 6), SW / 2, 60, C_TEXT, C_BG, TC_DATUM);
+  useFont(F_SMALL);
+  if (b.length()) text(fitText(tft, b, SW - 6), SW / 2, 76, C_MUTED, C_BG, TC_DATUM);
+  struct tm t;
+  localtime_r(&q.when, &t);
+  snprintf(buf, sizeof(buf), "%02d:%02d · %d %s", t.tm_hour, t.tm_min, t.tm_mday, MONTHS[t.tm_mon]);
+  text(buf, SW / 2, 96, C_TEXT, C_BG, TC_DATUM);
+  snprintf(buf, sizeof(buf), "Derinlik %.0f km", q.depth);
+  text(buf, SW / 2, 111, C_MUTED, C_BG, TC_DATUM);
+  char age[16];
+  ageText(q.when, age, sizeof(age));
+  if (strcmp(age, "şimdi")) strcat(age, " önce");
+  text(age, SW / 2, 126, C_WARN, C_BG, TC_DATUM);
+  tft.drawFastHLine(0, 144, SW, C_LINE);
+  text("Kandilli · Bas: kapat", SW / 2, 147, C_DIM, C_BG, TC_DATUM);
+}
+
+void closeOverlay() {
+  ov.active = false;
+  applyBacklight();
+  tft.fillScreen(C_BG);
+  if (standby) { standbyDirty = true; return; }
+  dStatus = dVol = dWeather = true;
+  if (menu != Menu::None) {
+    dMenu = true;
+    listTouched = millis();
+  } else {
+    dStation = dInfo = dSong = true;
+  }
+}
+
+void pollOverlay() {
+  if (!ov.drawn) { ov.drawn = true; drawQuakeScreen(); return; }
+  takeSteps();
+  if (pollButton() || (ov.until && (int32_t)(millis() - ov.until) >= 0)) closeOverlay();
+}
+
+// ---- Alarm, uyku zamanlayıcı, gelen deprem verisi ----
+int alarmDay = -1;  // alarmın bugün çaldığı gün (yılın günü)
+uint32_t lastTimerTick = 0, shownQuakeVer = 0, shownAlertVer = 0;
+int shownSleepMin = -1;
+
+void fireAlarm() {
+  Serial.println("[alarm] caliyor");
+  if (ov.active) closeOverlay();
+  const bool playing = started && !standby && stream != Net::Failed;
+  if (standby) {
+    standby = false;
+    applyBacklight();
+    tft.fillScreen(C_BG);
+    dStatus = dVol = dWeather = true;
+  }
+  if (menu != Menu::None) closeMenu();
+  if (!playing) {
+    rampStart = millis();
+    appliedVol = -1;
+    applyVol();
+    play(cat, idx);
+  }
+  toast("Günaydın! Alarm");
+}
+
+void tickTimers() {
+  if (quakeVer != shownQuakeVer) {
+    portENTER_CRITICAL(&qMux);
+    memcpy(qList, qShared, sizeof(qList));
+    qCount = qSharedN;
+    shownQuakeVer = quakeVer;
+    portEXIT_CRITICAL(&qMux);
+    qLoaded = true;
+    if (menu == Menu::Quakes) {
+      listCursor = std::min(listCursor, qCount);
+      dMenu = true;
+    }
+  }
+  if (qAlertVer != shownAlertVer) {
+    Quake q;
+    portENTER_CRITICAL(&qMux);
+    q = qAlert;
+    shownAlertVer = qAlertVer;
+    portEXIT_CRITICAL(&qMux);
+    prefs.putULong("q_last", (uint32_t)q.when);
+    openOverlay(q, true);
+  }
+  const uint32_t now = millis();
+  if (now - lastTimerTick < 1000) return;
+  lastTimerTick = now;
+  applyVol();
+  if (sleepUntil && (int32_t)(now - sleepUntil) >= 0) {
+    if (ov.active) closeOverlay();
+    enterStandby();
+  } else if (sleepUntil && menu == Menu::Clock && sleepLeftMin() != shownSleepMin) {
+    shownSleepMin = sleepLeftMin();
+    dMenu = true;
+  }
+  struct tm t;
+  if (cfg.alarmOn && getLocalTime(&t, 0) && t.tm_hour * 60 + t.tm_min == cfg.alarmMin && t.tm_yday != alarmDay) {
+    alarmDay = t.tm_yday;
+    fireAlarm();
+  }
+}
+
+// ---- Kablosuz güncelleme (OTA) ----
+// Wi-Fi bağlanınca başlar. Bilgisayardan: pio run -e netradio_ota -t upload (istasyon listesi: -t uploadfs).
+// Yükleme başlayınca yayın durur, ekranda ilerleme çubuğu çıkar, bitince cihaz yeniden başlar.
+bool otaStarted = false;
+int otaPct = -1;
+
+void otaMessage(const char* msg, uint16_t col) {
+  tft.fillRect(0, 100, SW, 16, C_BG);
+  useFont(F_SMALL);
+  text(msg, SW / 2, 100, col, C_BG, TC_DATUM);
+}
+
+void startOta() {
+  ArduinoOTA.setHostname("radyo");
+  ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.onStart([] {
+    Serial.println("[ota] basladi");
+    audio.stopSong();
+    ledcWrite(BL_CH, 255);
+    tft.fillScreen(C_BG);
+    useFont(F_BOLD);
+    text("GÜNCELLEME", SW / 2, 30, C_TEXT, C_BG, TC_DATUM);
+    useFont(F_SMALL);
+    text("Wi-Fi ile yükleniyor", SW / 2, 48, C_MUTED, C_BG, TC_DATUM);
+    text("Gücü kesmeyin", SW / 2, 130, C_WARN, C_BG, TC_DATUM);
+    tft.drawRoundRect(10, 80, SW - 20, 12, 5, C_LINE);
+    otaPct = -1;
+  });
+  ArduinoOTA.onProgress([](unsigned int p, unsigned int total) {
+    const int pct = total ? (int)((uint64_t)p * 100 / total) : 0;
+    if (pct == otaPct) return;
+    otaPct = pct;
+    tft.fillRoundRect(12, 82, std::max(4, (SW - 24) * pct / 100), 8, 3, C_OK);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%%%d", pct);
+    otaMessage(buf, C_TEXT);
+  });
+  ArduinoOTA.onEnd([] {
+    Serial.println("[ota] bitti, yeniden baslatiliyor");
+    otaMessage("Tamam, yeniden başlıyor", C_OK);
+  });
+  ArduinoOTA.onError([](ota_error_t e) {
+    Serial.printf("[ota] hata %u\n", (unsigned)e);
+    otaMessage("Güncelleme hatası", C_ERR);
+    delay(2000);
+    ESP.restart();
+  });
+  ArduinoOTA.begin();
+  otaStarted = true;
+  Serial.printf("[ota] hazir: radyo.local  %s\n", WiFi.localIP().toString().c_str());
 }
 }  // namespace
 
@@ -1233,6 +1809,8 @@ void setup() {
   // Hoparlör akım darbesinde zayıf USB yüzünden brownout reseti olmasın
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
   Serial.begin(115200);
+  // Kendiliğinden yeniden başlıyorsa sebebi: 1 güç verildi, 3 yazılım, 4 çökme (panik), 5/6/7 bekçi köpeği, 9 brownout
+  Serial.printf("[acilis] reset sebebi: %d\n", (int)esp_reset_reason());
   pinMode(ENC_CLK, INPUT_PULLUP);
   pinMode(ENC_DT, INPUT_PULLUP);
   pinMode(ENC_SW, INPUT_PULLUP);  // KY-040'ın SW pull-up'ı çoğu kartta takılı değil
@@ -1243,52 +1821,32 @@ void setup() {
   prefs.begin("radio");
   favs = prefs.getString("favs");
   recents = prefs.getString("recent");
-  statDay = prefs.getUInt("sday", 0);  // gün tutmuyorsa saat gelince checkStatDay sıfırlar
-  listenMs = prefs.getUInt("ssec", 0) * 1000;
-  savedSec = listenMs / 1000;
-  songCount = prefs.getUInt("ssong", 0);
+  for (const char* k : {"sday", "ssec", "ssong"}) if (prefs.isKey(k)) prefs.remove(k);  // dinleme sayacı kaldırıldı
   for (const char* k : {"tone0", "tone1", "tone2"}) if (prefs.isKey(k)) prefs.remove(k);  // ton ayarı kaldırıldı; eski kayıtları sil
+  loadCfg();
+  qLastAlert = prefs.getULong("q_last", 0);  // yeniden açılınca aynı deprem için tekrar uyarı çıkmasın
   // Liste düzenlenince sıra kayar; son istasyon adresiyle aranır, bulunamazsa ilk istasyon
   const String last = prefs.getString("url");
+  bool lastFound = false;
   for (int c = 0; c < (int)cats.size(); c++)
     for (int i = 0; i < (int)cats[c].st.size(); i++)
-      if (cats[c].st[i].url == last) { cat = selCat = c; idx = selIdx = i; }
+      if (cats[c].st[i].url == last) { cat = selCat = c; idx = selIdx = i; lastFound = true; }
 
   tft.init();
-  tft.setRotation(2);  // dikey, J2 pinleri üstte
+  tft.setRotation(TFT_ROT);  // dikey 128x160
   tft.setTextWrap(false, false);
   ledcSetup(BL_CH, 5000, 8);
   ledcAttachPin(TFT_BL, BL_CH);
-  ledcWrite(BL_CH, BL_DAY);
-  // Şarkı satırı sprite'ları RAM parçalanmadan önce, en başta ayrılır (~22 KB)
-  sprA.createSprite(SPR_W, 28);
+  ledcWrite(BL_CH, BRIGHT[cfg.bright]);
+  // Şarkı satırı sprite'ları RAM parçalanmadan önce, en başta ayrılır (~8 KB)
+  sprA.createSprite(SPR_W, 18);
   sprA.loadFont(F_MED);
   sprA.setTextWrap(false, false);
-  sprB.createSprite(SPR_W, 22);
+  sprB.createSprite(SPR_W, 16);
   sprB.loadFont(F_SMALL);
   sprB.setTextWrap(false, false);
 
-  tft.fillScreen(C_BG);
-  useFont(F_MED);
-  text("Wi-Fi bağlanıyor…", SW / 2, SH / 2, C_MUTED, C_BG, MC_DATUM);
-  dht.begin();
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("[net] baglaniyor");
-  for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED; i++) {
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println(WiFi.status() == WL_CONNECTED ? " tamam" : " BASARISIZ");
-  if (WiFi.status() != WL_CONNECTED) {  // modem kapalı mı, ağ görünüyor mu?
-    Serial.printf("[net] durum kodu %d\n", WiFi.status());
-    const int n = WiFi.scanNetworks();
-    for (int i = 0; i < n; i++)
-      Serial.printf("[net] ag: %s  %d dBm  kanal %d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
-  }
-  configTzTime(TZ_TR, "pool.ntp.org", "time.google.com");
-  xTaskCreatePinnedToCore(weatherTask, "hava", 6144, nullptr, 1, nullptr, 0);
+  splash();
 
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 #if USE_POT
@@ -1301,20 +1859,34 @@ void setup() {
 #if STATION_SCAN
   scan();
 #endif
-  play(cat, idx);
+  dStatus = dVol = dWeather = true;
+  portENTER_CRITICAL(&encMux);
+  encSteps = 0;  // açılış ekranındaki çevirmeler menüyü kaydırmasın
+  portEXIT_CRITICAL(&encMux);
+  buildMain();
+  if (cfg.bootPlay && lastFound) play(cat, idx);
+  else openMain(mainRowOf(MK_CAT, cat));  // imleç son dinlenen kategoride
   Serial.printf("[bellek] bos heap: %u\n", ESP.getFreeHeap());
 }
 
 void loop() {
   audio.loop();
-  pollNavigation();
+  if (otaStarted) ArduinoOTA.handle();
+  else if (WiFi.status() == WL_CONNECTED) startOta();
+  tickTimers();
+  if (ov.active) {
+    pollOverlay();
+  } else if (standby) {
+    pollStandby();
+  } else {
+    pollNavigation();
+    updateDisplay();
+  }
 #if USE_POT
   pollPot();
 #endif
-  pollDht();
   pollStream();
   tickStatus();
-  updateDisplay();
   if (Serial.available()) {
     const char c = Serial.read();
     if (c == 'n') play(cat, idx + 1);
@@ -1340,13 +1912,6 @@ void audio_showstreamtitle(const char* info) {
   }
   strncpy(title, info, sizeof(title) - 1);
   title[sizeof(title) - 1] = 0;
-  // "Sanatçı - Şarkı" biçimindeki her yeni başlık bir şarkı sayılır (istasyon adı, reklam sayılmaz)
-  if (strstr(info, " - ") && strcmp(info, lastSong)) {
-    strncpy(lastSong, info, sizeof(lastSong) - 1);
-    lastSong[sizeof(lastSong) - 1] = 0;
-    songCount++;
-    if (indoorPage == 2) dIndoor = true;
-  }
   if (stream == Net::Playing) updateSongLines();
 }
 // Çözülen her ses bloğu hoparlöre gitmeden önce buradan geçer; spektrum çubukları için toplanır.

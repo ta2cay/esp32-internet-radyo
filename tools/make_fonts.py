@@ -12,12 +12,13 @@ TEXT = ("".join(chr(c) for c in range(0x21, 0x7F))
         + "ÇçĞğİıÖöŞşÜüÂâÎîÛûÉéÁáÀàÈèÄäËëÍíÑñÓóÚú°·–—‘’“”…")
 DIGITS = "0123456789-+.:%°"
 
+# 1.8" ST7735 128x160 ekran için boylar (v1'deki 2.8" ILI9341 için 15/15/21/28/47 idi)
 FONTS = [  # (dizi adı, dosya, piksel boyu, karakterler, değişken font eksenleri [kalınlık, genişlik])
-    ("F_SMALL", "NotoSans-VF.ttf",                  15, TEXT, [400, 95]),
-    ("F_BOLD",  "NotoSans-VF.ttf",                  15, TEXT, [700, 93]),
-    ("F_MED",   "NotoSans-VF.ttf",                  21, TEXT, [700, 93]),
-    ("F_NAME",  "NotoSans-VF.ttf",                  28, TEXT, [700, 93]),
-    ("F_BIG",   "BarlowSemiCondensed-SemiBold.ttf", 47, DIGITS, None),
+    ("F_SMALL", "NotoSans-VF.ttf",                  11, TEXT, [400, 95]),
+    ("F_BOLD",  "NotoSans-VF.ttf",                  11, TEXT, [700, 93]),
+    ("F_MED",   "NotoSans-VF.ttf",                  14, TEXT, [700, 93]),
+    ("F_NAME",  "NotoSans-VF.ttf",                  17, TEXT, [700, 93]),
+    ("F_BIG",   "BarlowSemiCondensed-SemiBold.ttf", 30, DIGITS, None),
 ]
 
 
